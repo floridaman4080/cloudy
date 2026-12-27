@@ -42,6 +42,9 @@ func TestBundledNetEase(t *testing.T) {
 				t.Fatal("not the official plugin, or without its updates")
 			}
 			defer p.Close()
+			if p.Ext().SongActions == nil || !p.Can("notInterested") || !p.Can("similarFM") {
+				t.Fatal("bundled NetEase song actions unavailable")
+			}
 			if src, err := h.Sources.Of(music.Ref{Source: music.NetEase}); err != nil || src != p {
 				t.Fatal("it does not take the account", err)
 			}

@@ -34,6 +34,8 @@ type Ext struct {
 	Messages   Messages
 	Together   Together
 
+	SongActions SongActions
+
 	// ScrobbleEndOnly skips Start and reports only plays that ended or reached 30 seconds.
 	ScrobbleEndOnly bool
 }
@@ -145,6 +147,13 @@ const (
 	FMFamiliar = "FAMILIAR" // songs like those they know
 	FMExplore  = "EXPLORE"  // songs new to them
 )
+
+// SongActions operates on an individual track. Feedback never removes it
+// from a playlist, changes a heart or asks the source to block it.
+type SongActions interface {
+	NotInterested(ctx context.Context, user, id string) error
+	SimilarFM(ctx context.Context, user, seed string, unplayed []string) ([]Track, error)
+}
 
 // Radio is the source's own endless radio, apart from its stations.
 type Radio interface {
