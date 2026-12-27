@@ -262,11 +262,12 @@ type app struct {
 	comments      commentState
 	tabCount      int // how many comments the last song with a count had
 
-	fmMode        int // the FM mode chosen, in fmModes
-	fmCoversState fmCoverStack
-	radioStarting string        // the radio asked for its first songs, or ""
-	playGen       int           // counts what was asked to play once loaded (play_request.go)
-	playlistPlay  *playlistPlay // the playlist to play once it has loaded, if one is
+	fmMode          int // the FM mode chosen, in fmModes
+	feedbackPending map[music.Ref]bool
+	fmCoversState   fmCoverStack
+	radioStarting   string        // the radio asked for its first songs, or ""
+	playGen         int           // counts what was asked to play once loaded (play_request.go)
+	playlistPlay    *playlistPlay // the playlist to play once it has loaded, if one is
 
 	volume        float64
 	volumeOpen    bool        // the volume popover of the player bar shows

@@ -57,6 +57,9 @@ func fmRadio(mode string) string { return "fm:" + mode }
 
 // radioLabel names a radio as the listener knows it.
 func radioLabel(name string) string {
+	if isSimilarRadio(name) {
+		return "相似歌曲漫游"
+	}
 	if name == heartRadio {
 		return "心动模式"
 	}
@@ -98,6 +101,12 @@ func (a *app) radioFeed(name string) func(got func([]music.Track)) {
 	return func(got func([]music.Track)) {
 		var fetch func() ([]music.Track, error)
 		switch {
+		case isSimilarRadio(name):
+			fetch = a.similarBatch(name)
+			if fetch == nil {
+				got(nil)
+				return
+			}
 		case strings.HasPrefix(name, "fm:"):
 			mode := strings.TrimPrefix(name, "fm:")
 			fetch = func() ([]music.Track, error) { return personalFM(mode) }
@@ -213,7 +222,7 @@ func (a *app) exitRadio() {
 	switch {
 	case isRoam(name):
 		label = "风格漫游"
-	case name != heartRadio:
+	case name != heartRadio && !isSimilarRadio(name):
 		label = "私人 FM"
 	}
 	a.toast = "已退出" + label

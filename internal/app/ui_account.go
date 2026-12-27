@@ -87,6 +87,7 @@ func (a *app) signedIn(prof *music.Account) {
 	a.likeNext = time.Time{}
 	a.cancelRadioStart()
 	a.profile = prof
+	a.feedbackPending = nil
 	accountUID.Store(a.uid())
 	if prof != nil {
 		mainAccountID.Store(&prof.ID)

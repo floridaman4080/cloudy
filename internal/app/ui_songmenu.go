@@ -61,7 +61,11 @@ func (a *app) songActionsNext(t *music.Track, pid music.Ref, withNext bool) [][]
 		copies = append(copies, menuAction{label: "复制链接", icon: iconLink, do: func() { copyText(song.URL) }})
 	}
 	// 查看评论 beside the first (#245).
-	groups := [][]menuAction{a.withComments(next, *t), copies}
+	groups := [][]menuAction{a.withComments(next, *t)}
+	if actions := a.trackDiscovery(song, pid, withNext); len(actions) > 0 {
+		groups = append(groups, actions)
+	}
+	groups = append(groups, copies)
 	if t.LocalPath != "" {
 		groups = append(groups, fileActions(song))
 	}
@@ -93,9 +97,6 @@ func (a *app) songActionsNext(t *music.Track, pid music.Ref, withNext bool) [][]
 	}
 	if lists := a.playlistActions(t, pid); len(lists) > 0 {
 		groups = append(groups, lists)
-	}
-	if label, do := a.dislikeKind(t); do != nil {
-		groups = append(groups, []menuAction{{label: label, icon: iconTrash, do: do}})
 	}
 	// On the drive's page, a song of the drive can leave it (#75).
 	if a.route.page == pageCloud {

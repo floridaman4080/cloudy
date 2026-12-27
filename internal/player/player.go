@@ -93,12 +93,13 @@ type Player struct {
 
 	// A radio goes on with the tracks its feed gives, as the queue nears
 	// its end, for as long as nothing else is played.
-	radio    string
-	feed     func(got func([]music.Track))
-	radioGen int  // counts radios, to drop what an old one gives
-	choice   int  // counts what the listener chose to play (Choice)
-	feeding  bool // the feed is asked
-	awaiting bool // at the queue's end, for what the feed gives
+	radio       string
+	beforeRadio *radioReturn
+	feed        func(got func([]music.Track))
+	radioGen    int  // counts radios, to drop what an old one gives
+	choice      int  // counts what the listener chose to play (Choice)
+	feeding     bool // the feed is asked
+	awaiting    bool // at the queue's end, for what the feed gives
 
 	// cover is the track's cover image as fetched, once it is, and coverOf
 	// the track it is of.
@@ -474,7 +475,12 @@ func (p *Player) EndRadio() {
 		return
 	}
 	awaiting := p.awaiting
+	back := p.beforeRadio
 	p.endRadio()
+	if back != nil && p.track != nil {
+		p.resumeAfterRadio(back, awaiting)
+		return
+	}
 	if p.at >= 0 && p.at+1 < len(p.order) {
 		kept := make([]music.Track, p.at+1)
 		for i, k := range p.order[:p.at+1] {
@@ -493,6 +499,7 @@ func (p *Player) EndRadio() {
 }
 
 func (p *Player) endRadio() {
+	p.beforeRadio = nil
 	p.radioGen++
 	p.radio, p.feed, p.feeding, p.awaiting = "", nil, false, false
 }
