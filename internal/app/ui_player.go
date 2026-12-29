@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/nya-owo/cloudy/internal/connect"
 	"github.com/nya-owo/cloudy/internal/music"
 	"github.com/nya-owo/cloudy/internal/player"
 )
@@ -550,6 +551,9 @@ func (a *app) barRoomIn(ww float32, floats bool) (r barRoom) {
 		r.tools = 4*barToolButton + 3*barToolGap // translation, the queue, the speaker, the details
 	}
 	r.songMin = 48 + 12 + 96 + 2*(countSlot(16, !r.compact)+4)
+	if connect.Available() {
+		r.tools += barToolButton + barToolGap
+	}
 	if a.inTogether() {
 		// The two of the room, before the tools (togetherAvatars).
 		r.tools += togetherAvatarsWidth(barToolIcon+2) + barToolGap
@@ -698,6 +702,9 @@ func (a *app) playerBarIn(liquid, floats bool) {
 // barTools are the buttons at the end of the player bar: a compact one keeps
 // some of them in the menu of the song's details.
 func (a *app) barTools(tr func() *music.Track, playing, compact func() bool, muted style.Color) {
+	if connect.Available() {
+		iconButton(crisp(iconPhone), barToolGlyph, muted, "跨设备播放").Style(square(barToolButton)).OnClick(func() { a.connect.open = true })
+	}
 	lit := func(on *bool) func() style.Color {
 		return now(func() style.Color {
 			if *on {

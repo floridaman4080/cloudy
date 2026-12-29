@@ -75,6 +75,7 @@ func (a *app) loginEnds() <-chan struct{} {
 
 // signedIn shows what is personal to prof, or to nobody.
 func (a *app) signedIn(prof *music.Account) {
+	a.connectStop()
 	a.nextLogin()
 	a.privKnown, a.privAsked = nil, nil
 	a.recent.resetAccount()

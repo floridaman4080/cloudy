@@ -54,6 +54,7 @@ type route struct {
 // app is the state both windows show. Everything in it is read and changed
 // on the main thread: by the views, and by goroutines through post.
 type app struct {
+	connect  connectState
 	plugins  pluginManager
 	pluginUI pluginView
 	// scrobbleStart is the song whose start NetEase was told, for its end
@@ -579,6 +580,7 @@ func Run() error {
 			a.remember(m, played, ended)
 			if ended {
 				a.together.natural = true
+				a.connect.natural = true
 			}
 		}
 		a.pl.Leaving = a.noteSpot
@@ -596,6 +598,7 @@ func Run() error {
 			a.syncThumbs()
 			a.syncPresence()
 			a.togetherNoteLocal()
+			a.connectNoteLocal()
 			a.scrobbleStarted()
 			a.placeTaskbarLyrics()
 			// 暂停后的桌面歌词已停止定时刷新，恢复播放时需唤醒其他窗口。
@@ -731,6 +734,9 @@ func Run() error {
 		}
 	}
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		if a.connect.client != nil {
+			a.connect.client.Close()
+		}
 		a.stopAutomation()
 		a.closeSongRecognition()
 		a.closePrivateMessages()

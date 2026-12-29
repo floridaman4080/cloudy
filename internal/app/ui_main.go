@@ -203,6 +203,7 @@ func (a *app) dialogs() {
 	a.effectsDialog()
 	a.lyricDownloadDialog()
 	a.togetherDialog()
+	a.connectDialog()
 	a.downloadQueueDialog()
 	a.uploadQueueDialog()
 }
