@@ -344,6 +344,7 @@ export class NeteaseRealtimeTransport {
         }
         console.log("NIM diag: starting isolated bootstrap child");
         const child = fork(modulePath, [], {
+            windowsHide: true,
             execArgv: useSourceModule ? [
                 "--import",
                 "tsx"

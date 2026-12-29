@@ -36,6 +36,7 @@ async function run(request) {
     return await plugin.chatRoomRequestEnterAsync(request.roomNumber, null, "");
 }
 let started = false;
+process.once("disconnect", ()=>process.exit(0));
 process.on("message", (raw)=>{
     if (started) return;
     started = true;

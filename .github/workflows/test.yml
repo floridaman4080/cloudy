@@ -52,6 +52,11 @@ jobs:
         run: go vet ./internal/... ./scripts/...
       - name: go test, but for internal/app
         run: go test $(go list ./internal/... ./scripts/... | grep -v '/internal/app$')
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.12.0'
+      - name: Test Connect sidecar
+        run: node --test internal/connect/sidecar/controller.test.mjs
       # A module of its own, so ./... leaves it out.
       - name: go vet and test drive
         working-directory: drive

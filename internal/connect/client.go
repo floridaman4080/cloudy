@@ -67,14 +67,36 @@ func RuntimeDir() (string, error) {
 
 var available = sync.OnceValue(func() bool {
 	dir, err := RuntimeDir()
-	if err != nil {
-		return false
-	}
-	_, err = os.Stat(filepath.Join(dir, "node.exe"))
-	return err == nil
+	return err == nil && runtimeReady(dir)
 })
 
 func Available() bool { return available() }
+
+func runtimeReady(dir string) bool {
+	for _, file := range []string{
+		"node.exe", "controller.mjs", "index.js", "package.json",
+		"nim-runtime/nimTicketBootstrap.js", "nim-runtime/realtimeTransport.js",
+		"node_modules/node-nim/build/Release/node-nim.node",
+	} {
+		info, err := os.Stat(filepath.Join(dir, file))
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func parseEvent(line []byte) (Event, bool) {
+	payload, ok := bytes.CutPrefix(line, []byte("PROBE "))
+	if !ok {
+		return Event{}, false
+	}
+	kind, data, ok := bytes.Cut(payload, []byte(" "))
+	if !ok || len(kind) == 0 || !json.Valid(data) {
+		return Event{}, false
+	}
+	return Event{Kind: string(kind), Data: bytes.Clone(data)}, true
+}
 
 // Start reads only our structured event lines. Native SDK diagnostic output
 // stays out of Cloudy's logs, including the private controller login session.
@@ -82,6 +104,9 @@ func Start(deliver func(Event)) (*Client, error) {
 	dir, err := RuntimeDir()
 	if err != nil {
 		return nil, err
+	}
+	if !runtimeReady(dir) {
+		return nil, errors.New("跨设备运行组件不完整")
 	}
 	cmd := exec.Command(filepath.Join(dir, "node.exe"), filepath.Join(dir, "controller.mjs"))
 	cmd.Dir = dir
@@ -119,14 +144,12 @@ func Start(deliver func(Event)) (*Client, error) {
 		scanner := bufio.NewScanner(out)
 		scanner.Buffer(make([]byte, 8192), 2<<20)
 		for scanner.Scan() {
-			line, ok := bytes.CutPrefix(scanner.Bytes(), []byte("PROBE "))
-			if !ok {
-				continue
+			if event, ok := parseEvent(scanner.Bytes()); ok {
+				deliver(event)
 			}
-			kind, data, ok := bytes.Cut(line, []byte(" "))
-			if ok && json.Valid(data) {
-				deliver(Event{string(kind), bytes.Clone(data)})
-			}
+		}
+		if scanner.Err() != nil {
+			_ = cmd.Process.Kill()
 		}
 		_ = cmd.Wait()
 		close(c.done)

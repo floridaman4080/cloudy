@@ -64,6 +64,8 @@ type Player struct {
 	// going on; SongStopped, if set, hears that it did.
 	StopAfterSong bool
 	SongStopped   func()
+	// HoldAfterSong lets a remote playback leader pick the next song.
+	HoldAfterSong func() bool
 	// PodcastSpeed is how fast episodes play, their pitch kept: 0 or 1 as
 	// recorded. Songs play as they are.
 	PodcastSpeed float64
@@ -348,6 +350,11 @@ func (p *Player) ended() {
 			p.loadSkipping(at, 0, false, 0, 1)
 			return
 		}
+		p.playing = false
+		p.sync()
+		return
+	}
+	if p.HoldAfterSong != nil && p.HoldAfterSong() {
 		p.playing = false
 		p.sync()
 		return

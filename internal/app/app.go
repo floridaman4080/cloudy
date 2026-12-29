@@ -580,13 +580,16 @@ func Run() error {
 			a.remember(m, played, ended)
 			if ended {
 				a.together.natural = true
-				a.connect.natural = true
 			}
 		}
 		a.pl.Leaving = a.noteSpot
 		a.pl.SongStopped = func() {
 			a.sleep.minutes = 0
 			a.toast = "定时结束，本首播完后已暂停"
+		}
+		a.pl.HoldAfterSong = func() bool {
+			a.connect.holdingEnd = a.connect.mode == "sync"
+			return a.connect.holdingEnd
 		}
 		a.startPresence()
 		a.pl.Changed = func() {

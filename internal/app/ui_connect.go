@@ -1,75 +1,132 @@
 package app
 
 import (
+	"slices"
+	"strings"
+	"time"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"rsc.io/qr"
 )
 
+var connectModes = [...]string{"local", "phone", "sync"}
+
 func (a *app) connectDialog() {
 	r := &a.connect
 	a.dialog("cross-device", 0.2, &r.open, func(panel ui.Element) {
-		a.dialogPane(panel, 26, false)
-		ink := a.inkOn(false)
-		panel.Style(s.Width(420), s.TextColor(ink.text))
+		onDark := a.nowPlaying
+		a.dialogPane(panel, 26, onDark)
+		ink := a.inkOn(onDark)
+		panel.Style(s.Width(400), s.MaxWidth(s.Percent(94)), s.TextColor(ink.text))
 		panel.Children(func() {
-			dialogHeader(ink, "跨设备播放", now(func() string { return r.status }), func() { r.open = false })
-			ui.Column().Style(s.Padding(0, 28, 24, 28), s.Gap(10)).Children(func() {
+			dialogHeader(ink, "跨设备播放", now(func() string {
+				if r.status != "" {
+					return r.status
+				}
+				if a.profile == nil {
+					return "登录网易云主账号后可连接手机"
+				}
+				return ""
+			}), func() { r.open = false })
+			ui.Column().Style(s.Padding(0, 28, 22, 28), s.Gap(12)).Children(func() {
+				connectDevice(ink, iconMonitor, "本机 Cloudy", func() string {
+					if r.mode == "phone" {
+						return "待机"
+					}
+					if a.pl.Playing() {
+						return "播放中"
+					}
+					return "可用"
+				}, func() bool { return r.mode != "phone" })
+				connectDevice(ink, iconPhone, "手机网易云音乐", func() string {
+					switch {
+					case r.snap.Connected():
+						if r.snap.Command == nil {
+							return "等待手机播放"
+						}
+						return "已连接 · " + clock(time.Duration(connectProgress(*r.snap.Command))*time.Millisecond)
+					case r.snap.RoomPresent:
+						return "连接中"
+					default:
+						return "未连接"
+					}
+				}, func() bool { return r.snap.Connected() && (r.mode == "phone" || r.mode == "sync") })
+
 				when(func() bool { return r.name == "" }, func() {
-					ui.Text("使用独立网易云小号连接手机主账号的一起听房间。主账号继续用于本机播放。").Style(s.FontSize(12.5), s.TextColor(ink.muted), s.LineHeight(1.4))
-					by(func() *qr.Code { return r.code }, func(code *qr.Code) {
-						if code != nil {
-							ui.Box().Style(square(210), s.Background(s.RGB(255, 255, 255)), s.Radius(14), s.AlignSelf(s.Center)).Draw(func(p *ui.Painter, box ui.Rect) { drawQR(p, box, code, 12) })
-						}
-					})
-					primaryButton(now(func() string {
-						if r.client == nil {
-							return "绑定 / 连接小号"
-						}
-						return "重新连接小号"
-					}), iconPhone).OnClick(func() {
-						if r.pending != "login" {
-							if r.client != nil {
-								a.connectStop()
-							}
-							a.connectStart()
-						}
-					})
-					when(func() bool { return r.client != nil }, func() { softPill(iconX, "取消登录", pal.text).OnClick(a.connectStop) })
+					a.connectLoginPanel(ink)
 				}, func() {
-					ui.Text(now(func() string { return "控制小号 · " + r.name })).Style(s.FontSize(13), s.FontWeight(600))
-					when(func() bool { return !r.snap.RoomPresent }, func() {
-						ui.Text("在 iPhone 主账号中发起一起听，将分享链接粘贴到这里。首次连接时保持手机房间打开。").Style(s.FontSize(12.5), s.TextColor(ink.muted), s.LineHeight(1.4))
+					when(func() bool { return r.snap.RoomPresent }, func() {
+						a.connectModesPanel(ink)
+					}, func() {
+						ui.Text("在手机主账号中发起一起听，再粘贴邀请链接。").Style(s.FontSize(12.5), s.TextColor(ink.muted), s.LineHeight(1.4))
 						in := ui.TextInputBase(a.typed(func() *string { return &r.link })).Placeholder("粘贴一起听邀请链接")
 						in.OnSubmit(a.connectJoin)
-						in.Label("手机一起听邀请链接").Style(s.Height(36), s.PaddingX(12), s.Background(pal.hover), s.Radius(8))
-						primaryButton("连接手机", iconLink).OnClick(a.connectJoin)
-					}, func() {
-						ui.Text(now(a.connectTitle)).Style(s.FontSize(12.5), s.TextColor(ink.muted))
-						ui.Text(now(func() string {
-							switch r.mode {
-							case "phone":
-								return "在手机播放"
-							case "sync":
-								return "两端同步播放"
-							default:
-								return "本机 Cloudy"
-							}
-						})).Style(s.FontSize(14), s.FontWeight(600))
-						ready := now(func() bool { return !r.snap.Connected() || r.pending != "" || r.snap.Command == nil })
-						primaryButton("接到本机播放", iconPlay).Disabled(ready).OnClick(func() { a.connectSwitch("local") })
-						softPill(iconPhone, "切换到手机播放", pal.text).Disabled(ready).OnClick(func() { a.connectSwitch("phone") })
-						softPill(iconLink, "两台设备同步播放", pal.text).Disabled(ready).OnClick(func() { a.connectSwitch("sync") })
-						ui.Row().Style(s.Gap(8)).Children(func() {
-							softPill(iconPlay, "手机播放", pal.text).Disabled(ready).OnClick(func() { a.connectPhoneAction("play") })
-							softPill(iconPause, "暂停", pal.text).Disabled(ready).OnClick(func() { a.connectPhoneAction("pause") })
-							softPill(iconNext, "下一首", pal.text).Disabled(ready).OnClick(func() { a.connectPhoneAction("next") })
-						})
-						softPill(iconX, "结束设备连接", pal.text).OnClick(func() { r.mode = ""; r.pending = ""; a.connectSend(map[string]any{"action": "leave"}) })
+						in.Label("手机一起听邀请链接").Style(s.Height(36), s.PaddingX(12), s.Background(ink.hover), s.Radius(8))
+						primaryButton("连接手机", iconLink).Disabled(now(func() bool {
+							return strings.TrimSpace(r.link) == "" || r.pending != ""
+						})).OnClick(a.connectJoin)
 					})
-					softPill(iconX, "解绑小号", pal.text).OnClick(a.connectForget)
+					ui.Row().Style(s.Gap(8)).Children(func() {
+						when(func() bool { return r.snap.RoomPresent }, func() {
+							softPill(iconX, "结束设备连接", ink.text).Label("结束设备连接").
+								Disabled(now(func() bool { return r.pending != "" })).OnClick(a.connectLeave)
+						})
+						softPill(nil, "解绑小号", ink.text).Label("解绑小号").OnClick(a.connectForget)
+					})
 				})
 			})
 		})
+	})
+}
+
+func connectDevice(ink paneInk, icon *ui.SVG, name string, status func() string, selected func() bool) {
+	ui.Row().Style(s.Padding(10, 12), s.Gap(8), s.Align(s.Center), s.Background(ink.hover), s.Radius(14)).Children(func() {
+		ui.Icon(icon).Style(square(16), s.TextColor(ink.text))
+		ui.Text(name).Style(s.Grow(1), s.FontSize(13), s.FontWeight(600), s.SingleLine(true))
+		ui.Text(now(status)).Style(s.TextColor(ink.muted), s.FontSize(12), s.SingleLine(true))
+		ui.Box().Style(square(16)).Children(func() {
+			when(selected, func() { ui.Icon(iconCheck).Style(square(16), s.TextColor(ink.text)) })
+		})
+	})
+}
+
+func (a *app) connectLoginPanel(ink paneInk) {
+	r := &a.connect
+	when(func() bool { return r.pending == "login" }, func() {
+		by(func() *qr.Code { return r.code }, func(code *qr.Code) {
+			if code != nil {
+				ui.Box().Style(square(180), s.Background(white), s.Radius(14), s.AlignSelf(s.Center)).
+					Draw(func(p *ui.Painter, box ui.Rect) { drawQR(p, box, code, 12) })
+			}
+		})
+		softPill(iconX, "取消登录", ink.text).Label("取消登录").OnClick(a.connectStop)
+	}, func() {
+		ui.Text("绑定一个独立的网易云小号，用它连接手机主账号的一起听房间。").Style(s.FontSize(12.5), s.TextColor(ink.muted), s.LineHeight(1.4))
+		primaryButton("连接小号", iconPhone).OnClick(func() {
+			if r.client != nil {
+				a.connectStop()
+			}
+			a.connectStart()
+		})
+	})
+}
+
+func (a *app) connectModesPanel(ink paneInk) {
+	r := &a.connect
+	ui.Text("播放方式").Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(ink.muted))
+	a.segmentedOf(func() int { return max(0, slices.Index(connectModes[:], r.mode)) },
+		func(i int) { a.connectSwitch(connectModes[i]) },
+		[]segment{
+			{label: "本机", tip: "接续手机的播放队列"},
+			{label: "手机", tip: "把本机的播放队列交给手机"},
+			{label: "同步", tip: "两台设备同步播放"},
+		}, func() bool { return r.mode != "" }).
+		Style(s.AlignSelf(s.Start)).Label("播放方式").Disabled(now(func() bool { return !a.connectReady() }))
+	ui.Row().Style(s.Gap(8)).Children(func() {
+		disabled := now(func() bool { return !a.connectReady() })
+		softPill(iconPlay, "手机播放", ink.text).Label("手机播放").Disabled(disabled).OnClick(func() { a.connectPhoneAction("play") })
+		softPill(iconPause, "暂停", ink.text).Label("暂停手机").Disabled(disabled).OnClick(func() { a.connectPhoneAction("pause") })
+		softPill(iconNext, "下一首", ink.text).Label("手机下一首").Disabled(disabled).OnClick(func() { a.connectPhoneAction("next") })
 	})
 }
