@@ -255,7 +255,7 @@ type app struct {
 	loginKnown    *bool         // whether the app starts at login, once asked
 	sideDragging  bool          // the sidebar's edge is being dragged
 	shownTracks   []music.Track // the songs the page lists now, for choosing among them
-	recent        recentState   // the songs played on this computer
+	recent        recentState   // local and account play history
 	cloud         cloudState    // the listener's music cloud drive
 	up            uploadState   // the songs going up to the cloud drive
 	outputList    outputList    // the audio outputs, as last listed

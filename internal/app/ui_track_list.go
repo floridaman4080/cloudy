@@ -421,6 +421,16 @@ func (l *trackList) cells(row ui.Element, tr func() *music.Track, at func() int,
 				ui.Text(now(func() string { return tr().Reason })).Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(pal.accent),
 					s.Padding(1, 6), s.Radius(999), s.Background(pal.accent.Alpha(0.1)), s.SingleLine(true))
 			})
+			when(func() bool { return a.route.page == pageRecent && a.pageWidth() <= 820 }, func() {
+				stamp := func() recentStamp { return a.recentRowStamp(tr().Key()) }
+				ui.Text(now(func() string {
+					if label := stamp().label(); label != "" {
+						return "· " + label
+					}
+					return ""
+				})).Style(s.FontSize(11.5), s.TextColor(pal.muted), s.SingleLine(true), s.Shrink(1), s.MinWidth(0)).
+					Tooltip(now(func() string { return stamp().date() }))
+			})
 		})
 	})
 	// What can be done with a song, in its row as it is looked at (#245).
@@ -429,6 +439,7 @@ func (l *trackList) cells(row ui.Element, tr func() *music.Track, at func() int,
 	})
 	// An album's page has no column of the album its songs are on.
 	when(func() bool { return a.pageWidth() > 820 && a.route.page != pageAlbum }, func() { l.albumCell(tr, batch, hovered) })
+	when(func() bool { return a.pageWidth() > 820 && a.route.page == pageRecent }, func() { a.recentDeviceCell(tr) })
 	// A liked song's heart shows; the others' as the pointer is on them.
 	// A downloaded song, NetEase's still, has one too (1.3.10); a
 	// file NetEase knows nothing of keeps the room, its row in line.

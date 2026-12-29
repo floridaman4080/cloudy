@@ -15,7 +15,7 @@ import (
 
 // What the listener played in Cloudy on this computer is kept in
 // history.json in the user data directory, the latest first, each song
-// once, as the 最近播放 page lists it. A song counts once it is heard for
+// once. A song counts once it is heard for
 // a while, or to its end: one skipped past is not played.
 
 // playedSong is a song played, and when it was last.
@@ -126,23 +126,21 @@ func (a *app) saveHistory() {
 
 func (r *recentState) invalidate() {
 	r.tracks, r.shown = nil, nil
+	r.stamps = nil
 }
 
-// recentSongs are the songs the 最近播放 page lists: the one playing,
-// though it has not counted yet, then those played.
-// They are made again only as the songs played or the one playing change.
+// recentSongs lists the selected device's recent songs, or the combined
+// history of this computer and the account. Cloudy's current song stays at
+// the front when its own history is included, though it has not counted yet.
 func (a *app) recentSongs() []music.Track {
 	a.loadHistory()
 	r := &a.recent
 	if r.tracks == nil {
-		r.tracks = make([]music.Track, len(r.played))
-		for i, p := range r.played {
-			r.tracks[i] = p.Track.Track
-		}
+		r.tracks, r.stamps = recentHistory(r.played, r.remote, r.device)
 		r.tracks = withPrivileges(r.tracks, a.privKnown)
 	}
 	cur := a.pl.Current()
-	if cur == nil {
+	if cur == nil || (r.device != recentAll && r.device != recentLocal) {
 		return r.tracks
 	}
 	key := cur.Key()

@@ -572,6 +572,7 @@ func (a *app) load(r route) {
 		a.loadDownloads(false)
 	case pageRecent:
 		a.recent.sure = false
+		a.refreshRecent(false)
 	case pageWeek:
 		a.syncListening(false)
 		if a.week.tab == weekTabAll {

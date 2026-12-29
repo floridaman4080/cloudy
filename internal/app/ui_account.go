@@ -77,7 +77,10 @@ func (a *app) loginEnds() <-chan struct{} {
 func (a *app) signedIn(prof *music.Account) {
 	a.nextLogin()
 	a.privKnown, a.privAsked = nil, nil
-	a.recent.invalidate()
+	a.recent.resetAccount()
+	if a.batch.songs && a.batch.at.page == pageRecent {
+		a.batch = batchSelection{}
+	}
 	a.resetPrivateMessages()
 	for _, e := range a.likeEdits {
 		if e.timer != nil {
