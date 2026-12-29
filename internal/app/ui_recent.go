@@ -32,9 +32,11 @@ type recentState struct {
 // recentPage keeps the controls visible even if the selected device has
 // no plays yet, or the account history is still loading.
 func (a *app) recentPage() {
-	a.toolRows(a.recentSongs, true, a.recentHeader, func() {
-		when(func() bool { return len(a.recentSongs()) == 0 }, func() {
-			a.emptySaying(func() string {
+	when(func() bool { return len(a.recentSongs()) == 0 }, func() {
+		a.shownTracks = nil
+		a.scrollPage(func() {
+			a.recentHeader()
+			a.emptySaying(now(func() string {
 				switch {
 				case a.profile == nil:
 					return "还没有播放记录：在 Cloudy 里听过的歌会出现在这里"
@@ -44,9 +46,9 @@ func (a *app) recentPage() {
 					return "该设备暂无播放记录"
 				}
 				return "还没有播放记录"
-			})
+			}))
 		})
-	})
+	}, func() { a.toolRows(a.recentSongs, true, a.recentHeader) })
 }
 
 func (a *app) recentHeader() {

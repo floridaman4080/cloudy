@@ -203,6 +203,30 @@ func TestRecentDeviceFilterUI(t *testing.T) {
 	}
 }
 
+// An empty page, or an empty device after filtering, still has a way to
+// refresh and return to a device with records.
+func TestRecentEmptyStillShowsControls(t *testing.T) {
+	a := newTestApp()
+	a.settings = defaultSettings()
+	a.route = route{page: pageRecent}
+	tt := ui.NewTester(a.view, 1280, 820)
+	settle(tt)
+	if !tt.HasText("还没有播放记录：在 Cloudy 里听过的歌会出现在这里") {
+		t.Fatalf("empty signed-out page: %v", tt.Texts())
+	}
+	a.profile = &music.Account{ID: "1"}
+	a.recent.device = recentIPhone
+	a.recent.invalidate()
+	a.redraw()
+	settle(tt)
+	if !tt.HasText("该设备暂无播放记录") {
+		t.Fatalf("empty device page: %v", tt.Texts())
+	}
+	if _, ok := tt.Find("筛选设备"); !ok {
+		t.Fatal("empty device lost its filter")
+	}
+}
+
 // Save optional frames of the combined list and the device filter for review.
 func TestRecentDeviceFrames(t *testing.T) {
 	if os.Getenv("NM_FIX_FRAMES") == "" {
