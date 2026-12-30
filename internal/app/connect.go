@@ -45,6 +45,8 @@ type connectState struct {
 	code                                    *qr.Code
 	snap                                    connect.Snapshot
 	applying, holdingEnd                    bool
+	syncLead, syncDirty                     bool
+	syncRetryAt                             time.Time
 	lastApplied                             int64
 	local                                   togetherTold
 	loadSong                                string
@@ -208,6 +210,7 @@ func (a *app) connectEvent(e connect.Event) {
 			return
 		}
 		wasConnected := r.snap.Connected()
+		wasMainPresent := r.snap.MainPresent
 		if old := r.snap.Command; old != nil && (v.Command == nil || v.Command.ServerSeq <= old.ServerSeq) {
 			v.Command = old
 		}
@@ -217,7 +220,10 @@ func (a *app) connectEvent(e connect.Event) {
 				r.pending, r.status = "", "正在连接实时消息…"
 			}
 			if wasConnected {
-				a.connectInterrupted()
+				a.connectConnectionLost()
+			}
+			if r.mode == "sync" && r.syncLead {
+				a.connectPublishLocal()
 			}
 			return
 		}
@@ -225,26 +231,36 @@ func (a *app) connectEvent(e connect.Event) {
 			r.pending = ""
 			r.status = "手机已连接"
 		}
-		if r.mode == "sync" && r.pending == "" && v.Command != nil && (!wasConnected || v.Command.Actor == "phone-main") {
+		if r.mode == "sync" && r.syncLead {
+			if !wasConnected || !wasMainPresent {
+				r.syncDirty = true
+				r.syncRetryAt = time.Time{}
+			}
+			a.connectLeadObserve(v.Command)
+		} else if r.mode == "sync" && r.pending == "" && v.Command != nil && (!wasConnected || v.Command.Actor == "phone-main") {
 			a.connectFollow(*v.Command, !wasConnected)
 		} else if !wasConnected && r.mode == "phone" {
 			a.connectNoteLocal()
 		}
 	case "NIM_EVENT":
 		var v struct {
-			Song, Playing, Type, Actor                 string
+			Song, Former, Playing, Type, Actor         string
 			Progress, ClientSeq, ServerSeq, ReceivedAt int64
 		}
 		if json.Unmarshal(e.Data, &v) != nil || v.Song == "" || !r.snap.RoomPresent || v.Actor == "unknown" {
 			return
 		}
-		p := connect.Playback{Song: v.Song, Playing: v.Playing == "PLAY", Type: v.Type, Actor: v.Actor, Progress: v.Progress, ClientSeq: v.ClientSeq, ServerSeq: v.ServerSeq, ObservedAt: v.ReceivedAt}
+		p := connect.Playback{Song: v.Song, Former: v.Former, Playing: v.Playing == "PLAY", Type: v.Type, Actor: v.Actor, Progress: v.Progress, ClientSeq: v.ClientSeq, ServerSeq: v.ServerSeq, ObservedAt: v.ReceivedAt}
 		if old := r.snap.Command; old != nil && p.ServerSeq <= old.ServerSeq {
 			return
 		}
 		r.snap.Command = &p
 		if r.mode == "sync" && r.pending == "" && r.snap.Connected() && p.Actor == "phone-main" {
-			a.connectFollow(p, false)
+			if r.syncLead {
+				a.connectLeadObserve(&p)
+			} else {
+				a.connectFollow(p, false)
+			}
 		}
 	case "CONFIRMED":
 		var v struct {
@@ -261,6 +277,7 @@ func (a *app) connectEvent(e connect.Event) {
 			}
 			r.handoff = nil
 			r.pending, r.mode, r.status = "", "local", "已切换到本机"
+			a.connectResetLead()
 			r.applying = true
 			a.pl.SetPlayingAt(time.Duration(max(0, v.Progress))*time.Millisecond, true)
 			r.applying = false
@@ -268,12 +285,23 @@ func (a *app) connectEvent(e connect.Event) {
 		} else if r.pending == "command" || r.pending == "takeover" {
 			if r.pending == "takeover" {
 				r.mode = "local"
+				a.connectResetLead()
 			}
 			r.pending, r.status = "", "实时指令已确认"
+			if r.mode == "sync" && r.syncLead && v.Song != "" {
+				a.connectResetLead()
+				if r.snap.Command == nil || v.ServerSeq >= r.snap.Command.ServerSeq {
+					r.snap.Command = &v.Playback
+					a.connectFollow(v.Playback, true)
+				}
+			}
 			a.connectNoteLocal()
 		}
 	case "TRANSFERRED":
-		var v struct{ ID int }
+		var v struct {
+			ID int
+			connect.Playback
+		}
 		if json.Unmarshal(e.Data, &v) != nil || v.ID != r.request {
 			return
 		}
@@ -286,24 +314,51 @@ func (a *app) connectEvent(e connect.Event) {
 				return
 			}
 			r.pending, r.mode, r.status = "", "phone", "手机播放指令已确认"
+			a.connectResetLead()
 			r.applying = true
 			a.pl.SetPlaying(false)
 			r.applying = false
 		case "sync-transfer":
 			r.pending, r.status = "", "同步指令已确认"
 			a.connectNoteLocal()
+		case "sync-publish":
+			r.pending, r.status = "", "同步播放 · 本机主控"
+			if v.Song != "" && (r.snap.Command == nil || v.ServerSeq >= r.snap.Command.ServerSeq) {
+				r.snap.Command = &v.Playback
+			}
+			r.lastApplied = max(r.lastApplied, v.ServerSeq)
+			a.connectNoteLocal()
+			a.connectLeadObserve(r.snap.Command)
 		}
 	case "ROOM_ENDED":
-		a.connectFail("手机房间已结束，请重新连接")
-		r.snap, r.mode, r.lastApplied = connect.Snapshot{}, "", 0
+		var v struct{ Recovering bool }
+		_ = json.Unmarshal(e.Data, &v)
+		r.snap, r.lastApplied = connect.Snapshot{}, 0
+		if v.Recovering && r.mode == "sync" {
+			a.connectFail("手机房间暂不可用，本机继续播放并等待恢复")
+			a.connectTakeLead()
+		} else {
+			a.connectFail("手机房间已结束，请重新连接")
+			r.mode = ""
+			a.connectResetLead()
+			if v.Recovering && r.client != nil {
+				_ = r.client.Send(map[string]any{"action": "cancel-recovery"})
+			}
+		}
 	case "ACTION_ERROR", "PROBE_ERROR":
 		var v struct {
 			ID      int
 			Message string
 		}
 		if json.Unmarshal(e.Data, &v) == nil && (e.Kind == "PROBE_ERROR" || (v.ID == r.request && r.pending != "")) {
+			publishing := r.pending == "sync-publish"
 			a.connectFail(v.Message)
 			r.code = nil
+			if publishing && r.syncLead {
+				r.syncDirty = true
+				r.syncRetryAt = time.Now().Add(5 * time.Second)
+				r.status = "本机继续播放，等待手机同步"
+			}
 		}
 	case "POLL_ERROR":
 		a.connectInterrupted()
@@ -311,18 +366,26 @@ func (a *app) connectEvent(e connect.Event) {
 		a.connectFail("控制进程已退出，可重新连接")
 		r.client, r.snap, r.mode, r.lastApplied, r.code = nil, connect.Snapshot{}, "", 0, nil
 		r.name = ""
+		a.connectResetLead()
 	}
 }
 
 func (a *app) connectInterrupted() {
+	a.connect.snap.NIMConnected = false
+	a.connectConnectionLost()
+}
+
+func (a *app) connectConnectionLost() {
 	r := &a.connect
-	r.snap.NIMConnected = false
 	if r.pending == "local-load" {
 		a.connectFail("实时连接中断，切换已取消")
 		return
 	}
 	if r.pending == "" || r.pending == "join" {
 		r.status = "连接暂时中断，正在重试"
+	}
+	if r.syncLead {
+		r.syncDirty = true
 	}
 }
 
@@ -337,7 +400,7 @@ func (a *app) connectJoin() {
 }
 
 func (a *app) connectLeave() {
-	if a.connect.snap.RoomPresent && a.connect.pending == "" {
+	if (a.connect.snap.RoomPresent || a.connect.mode == "sync") && a.connect.pending == "" {
 		a.connect.status = "正在结束设备连接…"
 		a.connectSend("leave", map[string]any{"action": "leave"})
 	}
@@ -496,6 +559,7 @@ func (a *app) connectLocalReady() {
 	if !r.snap.Command.Playing {
 		r.handoff = nil
 		r.pending, r.mode, r.status = "", "local", "已接续到本机（暂停）"
+		a.connectResetLead()
 		return
 	}
 	a.connectSend("local-pause", map[string]any{"action": "pause", "song": h.song})
@@ -594,6 +658,7 @@ func (a *app) connectSwitch(mode string) {
 		r.transferFrom = togetherTold{list: localKey(local), playing: local.Playing}
 		a.connectSend("phone", v)
 	case "sync":
+		a.connectResetLead()
 		r.mode, r.status = "sync", "正在同步手机播放队列…"
 		a.connectFollow(*r.snap.Command, true)
 	}
@@ -624,16 +689,87 @@ func (a *app) connectRememberLocal() {
 	a.connect.local = togetherTold{song: l.Song, playing: l.Playing, pos: l.Position, at: time.Now(), list: localKey(l)}
 }
 
+func (a *app) connectResetLead() {
+	r := &a.connect
+	r.syncLead, r.syncDirty = false, false
+	r.syncRetryAt = time.Time{}
+}
+
+func (a *app) connectTakeLead() {
+	r := &a.connect
+	if !r.syncLead {
+		r.loadGen++
+		r.loadSong, r.loadQueue, r.syncTarget = "", nil, ""
+	}
+	r.syncLead, r.syncDirty = true, true
+	r.status = "同步播放 · 本机主控，等待手机同步"
+}
+
+// Publishing needs the controller and its room, even when the phone is not
+// currently present. The latest local state survives a failed publication.
+func (a *app) connectPublishLocal() {
+	r := &a.connect
+	if r.mode != "sync" || !r.syncLead || !r.syncDirty || r.pending != "" ||
+		!r.snap.RoomPresent || !r.snap.ControllerPresent || !r.snap.NIMConnected ||
+		a.inTogether() || a.pl.Loading() || time.Now().Before(r.syncRetryAt) {
+		return
+	}
+	v := a.connectTransfer()
+	if v == nil {
+		r.status = "本机队列暂时无法同步，继续本机播放"
+		r.syncRetryAt = time.Now().Add(5 * time.Second)
+		return
+	}
+	v["observedAt"] = time.Now().UnixMilli()
+	v["duration"] = a.pl.Duration().Milliseconds()
+	r.syncDirty = false
+	a.connectRememberLocal()
+	if !a.connectSend("sync-publish", v) {
+		r.syncDirty = true
+		r.syncRetryAt = time.Now().Add(5 * time.Second)
+	}
+}
+
+// Do not rewind to an old phone track when its app reopens. Once the phone
+// reports the current local song and position, normal two-way following resumes.
+func (a *app) connectLeadObserve(p *connect.Playback) {
+	r := &a.connect
+	if !r.syncLead || r.pending != "" {
+		return
+	}
+	if r.syncDirty {
+		a.connectPublishLocal()
+		return
+	}
+	if p == nil || p.Actor != "phone-main" || p.ServerSeq <= r.lastApplied || a.pl.Loading() {
+		return
+	}
+	l := a.togetherLocal()
+	matched := l.Song == p.Song && abs64(l.Position.Milliseconds()-connectProgress(*p)) <= 2500
+	advancedFromCurrent := (p.Type == music.RoomGoto || p.Type == music.RoomNext) && p.Former == l.Song && slices.Contains(r.snap.Queue, p.Song)
+	if l.Song != "" && (matched || advancedFromCurrent) {
+		a.connectResetLead()
+		a.connectFollow(*p, true)
+		return
+	}
+	r.syncDirty = true
+	a.connectPublishLocal()
+}
+
+func connectLocalChanged(l together.Local, old togetherTold) bool {
+	return l.Song != old.song || localKey(l) != old.list || l.Playing != old.playing ||
+		abs64((l.Position-old.posAt(time.Now())).Milliseconds()) > 2000
+}
+
 // A synchronised player normally waits for the phone to advance. When the
 // phone app is closed it can leave the room connected without doing so.
 func (a *app) connectHoldAfterSong() bool {
 	r := &a.connect
-	if r.mode != "sync" {
+	if r.mode != "sync" || r.syncLead {
 		return false
 	}
 	if !r.snap.Connected() || r.snap.Command == nil || a.pl.Current() == nil {
-		a.connectFail("手机连接已中断，已回到本机连续播放")
-		r.mode = "local"
+		a.connectTakeLead()
 		return false
 	}
 	wait := &connectEndWait{
@@ -664,8 +800,9 @@ func (a *app) connectEndTimeout(wait *connectEndWait) {
 		// The phone advanced or explicitly paused while we were waiting.
 		return
 	}
-	a.connectFail("手机未继续切歌，已回到本机连续播放")
-	r.mode = "local"
+	if r.mode == "sync" {
+		a.connectTakeLead()
+	}
 	a.pl.ContinueAfterHold()
 }
 
@@ -682,6 +819,21 @@ func (a *app) connectNoteLocal() {
 	if r.pending == "local-load" {
 		a.connectLocalReady()
 		return
+	}
+	if r.mode == "sync" && !a.pl.Loading() && r.syncTarget == "" {
+		l := a.togetherLocal()
+		changed := l.Song != "" && connectLocalChanged(l, r.local)
+		if !r.syncLead && !r.snap.Connected() && r.local.song != "" && changed {
+			a.connectTakeLead()
+		}
+		if r.syncLead {
+			if changed {
+				r.syncDirty = true
+				a.connectRememberLocal()
+			}
+			a.connectPublishLocal()
+			return
+		}
 	}
 	if !a.connectReady() || a.pl.Loading() {
 		return

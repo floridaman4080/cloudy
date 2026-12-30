@@ -68,7 +68,7 @@ func (a *app) connectDialog() {
 						})).OnClick(a.connectJoin)
 					})
 					ui.Row().Style(s.Gap(8)).Children(func() {
-						when(func() bool { return r.snap.RoomPresent }, func() {
+						when(func() bool { return r.snap.RoomPresent || r.mode == "sync" }, func() {
 							softPill(iconX, "结束设备连接", ink.text).Label("结束设备连接").
 								Disabled(now(func() bool { return r.pending != "" })).OnClick(a.connectLeave)
 						})

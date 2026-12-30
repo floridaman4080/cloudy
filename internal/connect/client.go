@@ -22,6 +22,7 @@ type Event struct {
 
 type Playback struct {
 	Song       string `json:"song"`
+	Former     string `json:"former"`
 	Playing    bool   `json:"playing"`
 	Progress   int64  `json:"progress"`
 	Type       string `json:"type"`

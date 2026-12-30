@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 const plugin = `
+import { existsSync } from "node:fs";
 let active, command;
 export async function signIn() {
  host.secrets.set("cookies", '{"MUSIC_U":"synthetic"}');
@@ -17,7 +18,7 @@ export async function signIn() {
 export const cloudy = {together:{
  async parse({text}) {const u=new URL(text);return {room:u.searchParams.get("room"),inviter:"1"}},
  async status() {
-  if(!active)return {status:"IDLE"};
+  if(!active||existsSync(process.env.CLOUDY_TEST_ROOM_MISSING))return {status:"IDLE"};
   await fetch("https://music.163.com/eapi/listen/together/status/get");
   return {status:"CONNECTED",room:{id:active,users:[{id:"1"},{id:"2"}]}};
  },
@@ -64,7 +65,7 @@ globalThis.fetch=async (url)=>{
 };
 `;
 
-test("the sidecar correlates final results and resets playback when joining a new room", {timeout: 10000}, async t=>{
+test("the sidecar confirms playback, recovers the same room, and resets when joining a new room", {timeout: 15000}, async t=>{
  const dir=await mkdtemp(join(tmpdir(),"cloudy-connect-test-"));
  t.after(()=>rm(dir,{recursive:true,force:true}));
  const nim=join(dir,"nim-runtime");
@@ -76,7 +77,8 @@ test("the sidecar correlates final results and resets playback when joining a ne
   writeFile(join(dir,"preload.mjs"),preload),
   writeFile(join(nim,"realtimeTransport.js"),transport),
  ]);
- const child=spawn(process.execPath,["--import",pathToFileURL(join(dir,"preload.mjs")).href,join(dir,"controller.mjs")],{stdio:["pipe","pipe","inherit"]});
+ const missing=join(dir,"room-missing");
+ const child=spawn(process.execPath,["--import",pathToFileURL(join(dir,"preload.mjs")).href,join(dir,"controller.mjs")],{stdio:["pipe","pipe","inherit"],env:{...process.env,CLOUDY_TEST_ROOM_MISSING:missing}});
  const closed=once(child,"close");
  t.after(async()=>{child.kill();await closed});
  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
@@ -103,13 +105,23 @@ test("the sidecar correlates final results and resets playback when joining a ne
  assert.equal((await read("NIM_STATUS")).connected,true);
  send({action:"pause",song:"2",id:3});
  assert.equal((await read("ACTION_ERROR")).id,3);
- send({action:"transfer",id:4,queue:["1","2"],random:[],mode:"ORDER_LOOP",song:"2",playing:true,progress:2000});
- assert.deepEqual(await read("TRANSFERRED"),{id:4,song:"2"});
+ send({action:"transfer",id:4,queue:["1","2"],random:[],mode:"ORDER_LOOP",song:"2",playing:true,progress:2000,observedAt:Date.now()-1500,duration:120000});
+ const transferred=await read("TRANSFERRED");
+ assert.equal(transferred.id,4);
+ assert.equal(transferred.song,"2");
+ assert.equal(transferred.actor,"controller");
+ assert.equal(transferred.playing,true);
+ assert.ok(transferred.progress>=3500);
  assert.equal(observed.includes("CONFIRMED"),false);
+ await writeFile(missing,"");
+ assert.equal((await read("ROOM_ENDED")).recovering,true);
+ await unlink(missing);
+ assert.equal((await read("JOIN_RESULT")).command.song,"2");
+ assert.equal((await read("NIM_STATUS")).connected,true);
  send({action:"pause",song:"2",id:5});
  assert.equal((await read("CONFIRMED")).id,5);
  send({action:"leave",id:6});
- await read("ROOM_ENDED");
+ assert.equal((await read("ROOM_ENDED")).recovering,false);
  joinRoom("second",7);
  const joined=await read("JOIN_RESULT");
  assert.equal(joined.command.song,"1");

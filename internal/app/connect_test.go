@@ -146,8 +146,18 @@ func TestConnectSyncContinuesWhenPhoneDoesNotAdvance(t *testing.T) {
 	a.pl.SetPlaying(false)
 	a.connectEndTimeout(wait)
 	loads.settle(t, a, 1)
-	if a.connect.mode != "local" || a.pl.Current().ID != "2" || !a.pl.Playing() || len(c.calls) != 0 {
+	if a.connect.mode != "sync" || !a.connect.syncLead || a.pl.Current().ID != "2" || !a.pl.Playing() ||
+		len(c.calls) != 1 || c.calls[0]["action"] != "transfer" || c.calls[0]["song"] != "2" {
 		t.Fatalf("local continuation failed: mode %q, song %v, playing %v, calls %v", a.connect.mode, a.pl.Current(), a.pl.Playing(), c.calls)
+	}
+	connectTestEvent(t, a, "TRANSFERRED", map[string]any{"id": a.connect.request, "song": "2", "playing": true, "actor": "controller", "serverSeq": 5})
+	if a.connectHoldAfterSong() {
+		t.Fatal("the local leader still waits for the phone to advance")
+	}
+	a.pl.Next()
+	loads.settle(t, a, 1)
+	if a.connect.mode != "sync" || len(c.calls) != 2 || c.calls[1]["song"] != "3" || !a.pl.Playing() {
+		t.Fatalf("local leadership did not advance and publish the following song: %v", c.calls)
 	}
 }
 
@@ -182,8 +192,81 @@ func TestConnectSyncEndWhileDisconnected(t *testing.T) {
 	connectTestRoom(a)
 	a.connect.mode = "sync"
 	a.connect.snap.NIMConnected = false
-	if a.connectHoldAfterSong() || a.connect.mode != "local" || a.connect.endWait != nil {
+	if a.connectHoldAfterSong() || a.connect.mode != "sync" || !a.connect.syncLead || a.connect.endWait != nil {
 		t.Fatal("disconnected sync blocked normal local advancement")
+	}
+}
+
+// Keep the local queue while the phone is absent, republish on reconnection,
+// and reject a newer command that reopens the phone on an old song.
+func TestConnectSyncLeadRestoresCurrentPlayback(t *testing.T) {
+	a := newTestApp()
+	a.pl.Cue([]music.Track{privateSong("1", "一"), privateSong("2", "二"), privateSong("3", "三")})
+	a.pl.Share(a.pl.Queue(), nil, playerMode(music.RoomOrderLoop), 0, 0, false)
+	a.pl.Hold(15 * time.Second)
+	c := connectTestRoom(a)
+	a.connect.mode = "sync"
+	a.connectTakeLead()
+	snapshot := a.connect.snap
+	connectTestEvent(t, a, "ROOM_ENDED", map[string]any{"recovering": true})
+	if a.connect.mode != "sync" || !a.connect.syncLead || !a.pl.Playing() || len(c.calls) != 0 {
+		t.Fatal("a temporary room loss ended sync or changed local playback")
+	}
+	snapshot.Command = &connect.Playback{Song: "2", Playing: true, Actor: "phone-main", ServerSeq: 8}
+	connectTestEvent(t, a, "HTTP_OBSERVED", snapshot)
+	if len(c.calls) != 1 || c.calls[0]["song"] != "1" || c.calls[0]["progress"] != int64(15000) {
+		t.Fatalf("reconnection did not publish the current song and progress: %v", c.calls)
+	}
+	connectTestEvent(t, a, "TRANSFERRED", map[string]any{"id": a.connect.request, "song": "1", "playing": true, "progress": 15000, "actor": "controller", "serverSeq": 9})
+	connectTestEvent(t, a, "NIM_EVENT", map[string]any{"song": "2", "former": "3", "type": "GOTO", "playing": "PLAY", "actor": "phone-main", "serverSeq": 10, "progress": 1000})
+	if len(c.calls) != 2 || c.calls[1]["song"] != "1" || a.pl.Current().ID != "1" || a.connect.mode != "sync" {
+		t.Fatalf("stale phone playback overrode the local leader: %v", c.calls)
+	}
+	connectTestEvent(t, a, "TRANSFERRED", map[string]any{"id": a.connect.request, "song": "1", "playing": true, "progress": 15000, "actor": "controller", "serverSeq": 11})
+	connectTestEvent(t, a, "NIM_EVENT", map[string]any{"song": "1", "playing": "PLAY", "actor": "phone-main", "serverSeq": 12, "progress": 15000})
+	if a.connect.syncLead || a.connect.mode != "sync" || len(c.calls) != 2 {
+		t.Fatal("the caught-up phone did not automatically recover normal sync")
+	}
+}
+
+// A newly reopened phone can also control the queue directly by advancing
+// from the song that Cloudy just published, rather than reporting a play echo.
+func TestConnectSyncLeadAcceptsPhoneNextFromCurrentSong(t *testing.T) {
+	a := newTestApp()
+	a.pl.Cue([]music.Track{privateSong("1", "一"), privateSong("2", "二"), privateSong("3", "三")})
+	a.pl.Hold(time.Second)
+	c := connectTestRoom(a)
+	a.connect.mode, a.connect.syncLead = "sync", true
+	a.connect.lastApplied = 1
+	connectTestEvent(t, a, "NIM_EVENT", map[string]any{"song": "2", "former": "1", "type": "GOTO", "playing": "PLAY", "actor": "phone-main", "serverSeq": 2})
+	if a.connect.mode != "sync" || a.connect.syncLead || a.connect.loadSong != "2" || len(c.calls) != 0 {
+		t.Fatal("an advance from the synchronised song was treated as stale playback")
+	}
+}
+
+// The room can be updated through the small account while the main account's
+// mobile app is temporarily missing, and a failed publish stays queued.
+func TestConnectSyncLeadPublishesWhilePhoneAbsent(t *testing.T) {
+	a := newTestApp()
+	a.pl.Cue([]music.Track{privateSong("1", "一"), privateSong("2", "二")})
+	a.pl.Hold(time.Second)
+	c := connectTestRoom(a)
+	a.connect.mode = "sync"
+	a.connectTakeLead()
+	snapshot := a.connect.snap
+	snapshot.MainPresent = false
+	connectTestEvent(t, a, "HTTP_OBSERVED", snapshot)
+	if len(c.calls) != 1 || a.connect.pending != "sync-publish" || !a.connect.snap.NIMConnected {
+		t.Fatalf("controller could not publish without phone presence: %v", c.calls)
+	}
+	connectTestEvent(t, a, "ACTION_ERROR", map[string]any{"id": a.connect.request, "message": "房间暂不可用"})
+	if a.connect.mode != "sync" || !a.connect.syncDirty || !a.pl.Playing() {
+		t.Fatal("a publish failure interrupted the local leader")
+	}
+	snapshot.MainPresent = true
+	connectTestEvent(t, a, "HTTP_OBSERVED", snapshot)
+	if len(c.calls) != 2 || c.calls[1]["song"] != "1" {
+		t.Fatalf("phone recovery did not retry the latest local state: %v", c.calls)
 	}
 }
 

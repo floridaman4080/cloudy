@@ -17,7 +17,7 @@ const allowed=new Set([
  "/eapi/listen/together/end/v2","/eapi/listen/together/sync/list/command/report","/eapi/v3/song/detail"
 ]);
 let capturedChatRoom=null, capturedRoom=null, qrMade=false, scanned=false;
-let controller, nimAccount, room, chatRoom, command, latest, observedAt=0;
+let controller, nimAccount, room, recoveringRoom, chatRoom, command, latest, observedAt=0;
 let seq=0, beatAt=0, interval, lastLine="", pending=Promise.resolve(), running=true, polling=false, retryAt=0, serverOffset=null;
 const echoes=new Map();
 const out=(label,value={})=>console.log("PROBE "+label+" "+JSON.stringify(value));
@@ -34,8 +34,14 @@ function actor(id){
 }
 const transport=new NeteaseRealtimeTransport(true,undefined,event=>{
  if(event.serverSeq && Math.abs(event.receivedAtMs-event.serverSeq)<120000)serverOffset=event.receivedAtMs-event.serverSeq;
- if(actor(event.senderId)==="controller"&&echoes.has(event.clientSeq)) echoes.get(event.clientSeq)(event);
- out("NIM_EVENT",{actor:actor(event.senderId),type:event.commandType,song:event.songId,
+ const sender=actor(event.senderId);
+ if(sender==="controller"&&echoes.has(event.clientSeq)) echoes.get(event.clientSeq)(event);
+ if(room&&sender!=="unknown"&&event.songId&&["PLAY","PAUSE"].includes(event.playStatus)&&event.serverSeq>0&&(!command||event.serverSeq>command.serverSeq)){
+  command={user:event.senderId,type:event.commandType,song:event.songId,former:event.formerSongId,playing:event.playStatus==="PLAY",
+   progress:event.progressMs,clientSeq:event.clientSeq,serverSeq:event.serverSeq};
+  observedAt=event.receivedAtMs;
+ }
+ out("NIM_EVENT",{actor:sender,type:event.commandType,song:event.songId,former:event.formerSongId,
  playing:event.playStatus,progress:event.progressMs,clientSeq:event.clientSeq,serverSeq:event.serverSeq,
  receivedAt:event.receivedAtMs});
 });
@@ -134,19 +140,20 @@ function roomSummary(s){
 function summarize(value){
  const c=value.command;
  const anchor=serverOffset!==null && c?.serverSeq>0 ? Math.min(observedAt,c.serverSeq+serverOffset) : observedAt;
- return {command:c?{song:c.song,playing:c.playing,progress:c.progress,type:c.type,actor:actor(c.user),clientSeq:c.clientSeq,serverSeq:c.serverSeq,observedAt:anchor}:null,queue:value.list?.display??[],random:value.list?.random??[],mode:value.list?.mode??""};
+ return {command:c?{song:c.song,former:c.former,playing:c.playing,progress:c.progress,type:c.type,actor:actor(c.user),clientSeq:c.clientSeq,serverSeq:c.serverSeq,observedAt:anchor}:null,queue:value.list?.display??[],random:value.list?.random??[],mode:value.list?.mode??""};
 }
-async function detachRoom(){
+async function detachRoom(recover=false){
+ recoveringRoom=recover?room:undefined;
  room=undefined;command=undefined;latest=undefined;chatRoom=undefined;
  seq=0;beatAt=0;observedAt=0;lastLine="";serverOffset=null;
  capturedRoom=null;capturedChatRoom=null;
- try{await transport.disconnect()}finally{out("ROOM_ENDED")}
+ try{await transport.disconnect()}finally{out("ROOM_ENDED",{recovering:!!recoveringRoom})}
 }
 async function observe(heartbeat=true){
  if(!room)throw new Error("手机房间未连接");
  const status=await together.status({});
  if(!status.room||status.room.id!==room){
-  await detachRoom();return;
+  await detachRoom(true);return;
  }
  const result=await playbackSnapshot();
  if(heartbeat&&!transport.getStatus().connected&&Date.now()>=retryAt){
@@ -187,8 +194,12 @@ async function sendReport(report){
   const beat=await together.heartbeat({room,song:report.song,playing:report.playing,progress:report.progress});
   beatAt=Date.now()+Math.max(3000,Math.min(15000,beat.next||5000));
   const event=await confirmed;
-  return {type:report.type,song:report.song,playing:report.playing,progress:report.progress,
-   clientSeq:report.seq,serverSeq:event.serverSeq,observedAt:event.receivedAtMs};
+  const result={type:report.type,song:report.song,former:report.former,playing:report.playing,progress:report.progress,
+   actor:"controller",clientSeq:report.seq,serverSeq:event.serverSeq,observedAt:event.receivedAtMs};
+  if(!command||result.serverSeq>=command.serverSeq){
+   command={...result,user:controller};observedAt=event.receivedAtMs;
+  }
+  return result;
  } finally {clearTimeout(timer);echoes.delete(report.seq)}
 }
 async function cleanup(endRoom=false){
@@ -214,12 +225,18 @@ async function normalizeInvite(text){
  return url.href;
 }
 async function attachRoom(id){
- room=id;beatAt=0;retryAt=0;lastLine="";
+ room=id;recoveringRoom=undefined;beatAt=0;retryAt=0;lastLine="";
  const status=await observe(false);
  if(!status)throw new Error("手机房间已结束");
  out("JOIN_RESULT",status);
  await retryNim();
  if(transport.getStatus().connected)await observe(false);
+}
+async function recoverRoom(){
+ const status=await together.status({});
+ if(status.room?.id===recoveringRoom&&status.room.users?.some(u=>String(u.id)===mainId)){
+  await attachRoom(recoveringRoom);
+ }
 }
 async function login(input){
  if(controller)throw new Error("小号已经登录");
@@ -245,10 +262,15 @@ async function transfer(input){
  if(JSON.stringify(queue)!==JSON.stringify(latest?.list?.display)||mode!==latest?.list?.mode||mode==="RANDOM"&&JSON.stringify(input.random)!==JSON.stringify(latest?.list?.random)){
   await together.replace({room,list:{display:queue,random:input.random,mode,versions:latest?.list?.versions??[]}});
  }
- if(command.song!==input.song)await sendReport({type:"GOTO",song:input.song,former:command.song,playing:input.playing,progress:0});
- await sendReport({type:input.playing?"PLAY":"PAUSE",song:input.song,former:input.song,playing:input.playing,progress:input.progress});
- if(input.playing&&input.progress>1000)await sendReport({type:"PROGRESS",song:input.song,former:input.song,playing:true,progress:input.progress});
- out("TRANSFERRED",{id:input.id,song:input.song});
+ const sameSong=command.song===input.song, formerProgress=currentProgress();
+ if(!sameSong)await sendReport({type:"GOTO",song:input.song,former:command.song,playing:input.playing,progress:0});
+ const elapsed=input.playing&&Number.isFinite(input.observedAt)?Math.max(0,Date.now()-input.observedAt):0;
+ const progress=Math.round(Math.min(input.progress+elapsed,input.duration>0?input.duration:Infinity));
+ let result=await sendReport({type:input.playing?"PLAY":"PAUSE",song:input.song,former:input.song,playing:input.playing,progress});
+ if(input.playing&&(progress>1000||(sameSong&&input.observedAt&&Math.abs(formerProgress-progress)>1000))){
+  result=await sendReport({type:"PROGRESS",song:input.song,former:input.song,playing:true,progress});
+ }
+ out("TRANSFERRED",{id:input.id,...result});
 }
 async function handle(input){
  switch(input.action){
@@ -270,6 +292,7 @@ async function handle(input){
    break;
   }
   case "connect":await connectNim();break;
+  case "cancel-recovery":recoveringRoom=undefined;break;
   case "transfer":await transfer(input);break;
   case "leave":if(room)await together.end({room});await detachRoom();break;
   case "snapshot":out("SNAPSHOT",{http:await observe(),nim:nimSummary()});break;
@@ -312,10 +335,10 @@ try{
  });
  rl.on("close",()=>{running=false;void pending.then(()=>cleanup(false)).finally(()=>process.exit(0))});
  interval=setInterval(()=>{
-  if(!running||!room||polling)return;
+  if(!running||(!room&&!recoveringRoom)||polling)return;
   polling=true;
   pending=pending.then(async()=>{
-   try{if(running&&room)await observe()}catch(err){lastLine="";out("POLL_ERROR",safeError(err))}
+   try{if(running&&room)await observe();else if(running&&recoveringRoom)await recoverRoom()}catch(err){lastLine="";out("POLL_ERROR",safeError(err))}
    finally{polling=false}
   });
  },2500);
