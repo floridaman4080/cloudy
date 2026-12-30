@@ -619,7 +619,7 @@ func TestSourceLedgerIdentity(t *testing.T) {
 		t.Fatalf("kept %d plays of another source's song", n)
 	}
 	a.keepListened(mine, time.Minute, true, false, now)
-	added := newPlays(a.ledger().plays, []music.Play{
+	_, added := reconcileListening(a.ledger().plays, nil, nil, []music.Play{
 		{Track: other, At: now.Add(time.Hour).UnixMilli(), Device: "android"},
 		{Track: mine, At: now.Add(2 * time.Hour).UnixMilli(), Device: "android"},
 	})

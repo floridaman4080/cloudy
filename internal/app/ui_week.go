@@ -97,7 +97,10 @@ func percentChange(secs, before int) string {
 
 // devicesLine says how a week's plays split between phones and computers.
 func devicesLine(r *weekReport) string {
-	n := r.phone + r.computer
+	n := r.phone + r.computer + r.other
+	if r.other > 0 {
+		return fmt.Sprintf("手机 %d%% · 电脑 %d%% · 未知 %d%%", r.phone*100/n, r.computer*100/n, 100-r.phone*100/n-r.computer*100/n)
+	}
 	switch {
 	case n == 0:
 		return ""
@@ -324,15 +327,32 @@ func (a *app) weekInner() float32 { return a.pageWidth() - 2*pagePad }
 func (a *app) weekHead(title string, sub func() string) {
 	ui.Row().Key("head").Style(s.Gap(20), s.Align(s.End), s.Justify(s.SpaceBetween), s.Margin(0, 0, 18, 0)).Children(func() {
 		ui.Column().Style(s.Gap(4), s.Shrink(1), s.MinWidth(0)).Children(func() {
-			ui.Text(now(sub)).Style(s.FontSize(12), s.FontWeight(600), s.TextColor(pal.muted), s.LetterSpacing(0.4), s.MaxLines(1))
+			ui.Text(now(func() string {
+				text := sub()
+				if a.listen.syncing {
+					text += " · 同步中…"
+				}
+				return text
+			})).Style(s.FontSize(12), s.FontWeight(600), s.TextColor(pal.muted), s.LetterSpacing(0.4), s.MaxLines(1))
 			ui.Text(title).Style(s.FontSize(30), s.FontWeight(700), s.LetterSpacing(-0.6), s.MaxLines(1))
 		})
-		a.segmented(func() int { return a.week.tab }, func(tab int) {
-			a.week.tab = tab
-			if tab == weekTabAll {
-				a.loadAllListening()
-			}
-		}, "本周", "往期", "全部").Key("tabs")
+		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			iconButton(iconRefresh, 16, pal.muted, "刷新听歌记录").Key("week-refresh").Disabled(now(func() bool { return a.listen.syncing })).OnClick(func() {
+				start := weekStartOf(time.Now())
+				if a.week.tab == weekTabPast {
+					if _, pick := a.pastWeeks(); !pick.IsZero() {
+						start = pick
+					}
+				}
+				a.refreshWeekListening(start)
+			})
+			a.segmented(func() int { return a.week.tab }, func(tab int) {
+				a.week.tab = tab
+				if tab == weekTabAll {
+					a.loadAllListening()
+				}
+			}, "本周", "往期", "全部").Key("tabs")
+		})
 	})
 }
 
@@ -386,7 +406,11 @@ func (a *app) weekSection(title, aside string) {
 
 // weekNote is a line saying where the page's figures come from.
 func (a *app) weekNote(text string) {
-	ui.Row().Key("note").Style(s.Gap(8), s.Align(s.Start), s.Padding(12, 16), s.Radius(14), s.Background(pal.hover), s.Margin(4, 0, 22, 0)).Children(func() {
+	a.weekNoteKey("note", text)
+}
+
+func (a *app) weekNoteKey(key, text string) {
+	ui.Row().Key(key).Style(s.Gap(8), s.Align(s.Start), s.Padding(12, 16), s.Radius(14), s.Background(pal.hover), s.Margin(4, 0, 22, 0)).Children(func() {
 		ui.Icon(iconInfo).Style(square(14), s.NoShrink(true), s.AlignSelf(s.Start), s.TextColor(pal.muted), s.Margin(2, 0, 0, 0))
 		ui.Text(text).Style(s.FontSize(12.5), s.LineHeight(1.5), s.TextColor(pal.muted), s.Grow(1), s.Shrink(1), s.MinWidth(0))
 	})
@@ -434,25 +458,31 @@ func (a *app) thisWeekPage() {
 			a.weekHead("本周听歌", just(sub))
 			by(func() data {
 				k := data{r: a.report(start), last: a.report(start.AddDate(0, 0, -7)), liked: a.likeRevision}
-				if len(k.r.songs) > 0 {
-					k.secs, k.days, k.ne = a.weekHeard(k.r)
+				k.secs, k.days, k.ne = a.weekHeard(k.r)
+				if k.secs > 0 || len(k.r.songs) > 0 {
 					_, k.lastDays, k.lastNE = a.weekHeard(k.last)
 					k.change = sameSpanChange(k.r, k.last, k.days, k.lastDays, k.ne, k.lastNE, today, time.Now())
 				}
 				return k
 			}, func(k data) {
 				r := k.r
-				if len(r.songs) == 0 {
+				if len(r.songs) == 0 && k.secs == 0 {
 					a.empty("这周还没有听歌记录")
+					a.weekPendingNote(r)
 					return
 				}
 				list := a.ledgerTracks(a.weekTracks(r))
-				a.weekPlayButtons(list)
+				if len(list) > 0 {
+					a.weekPlayButtons(list)
+				}
 				a.weekFigures(r, k.secs, k.ne, k.change)
+				a.weekPendingNote(r)
 				a.weekTime(r, &k.days, &k.lastDays, today)
-				a.weekRanks(r, list)
+				if len(list) > 0 {
+					a.weekRanks(r, list)
+				}
 				a.weekFacts(r, time.Now())
-				a.weekNote("按北京时间算一周（周日到周六）。这周在 Cloudy 听的歌都计入了" + accountSourceName() + "时，时长和每天的分钟数用" + accountSourceName() + "「听歌足迹」的数字，几分钟后更新；否则按 Cloudy 记下的算。歌曲、歌手、专辑按逐次播放记录，手机等其他设备从" + accountSourceName() + "补记，满 30 秒才算。")
+				a.weekNote("按北京时间算一周（周日到周六）。时长使用" + accountSourceName() + "「听歌足迹」加本机未上报的实际时长；足迹暂不可用时按账本估算。歌曲、歌手、专辑按跨设备有效播放统计，最近播放用于补充设备信息和待确认记录。")
 				a.weekSection("这周听过的歌", fmt.Sprintf("共 %d 首 · 按播放次数", len(r.songs)))
 			})
 		}
@@ -463,7 +493,7 @@ func (a *app) thisWeekPage() {
 // pastWeeks is the weeks before this one that the ledger has, the earliest
 // first, and which of them 往期 shows.
 func (a *app) pastWeeks() (weeks []time.Time, pick time.Time) {
-	weeks = listenWeeks(a.ledger().plays, time.Now())
+	weeks = a.ledger().weeks(time.Now())
 	weeks = weeks[:len(weeks)-1] // not this one
 	if len(weeks) == 0 {
 		return weeks, pick
@@ -523,8 +553,8 @@ func (a *app) pastWeekPage() {
 					secs, _, _ := a.weekHeard(a.report(w))
 					k.shown += secs
 				}
-				if len(k.r.songs) > 0 {
-					k.secs, k.days, k.ne = a.weekHeard(k.r)
+				k.secs, k.days, k.ne = a.weekHeard(k.r)
+				if k.secs > 0 || len(k.r.songs) > 0 {
 					k.beforeSecs, k.beforeDays, k.beforeNE = a.weekHeard(k.before)
 				}
 				return k
@@ -537,8 +567,9 @@ func (a *app) pastWeekPage() {
 				list := a.ledgerTracks(a.weekTracks(r))
 				a.weekStrip(weeks, pick)
 				a.weekPicker(weeks, pick, r, list)
-				if len(r.songs) == 0 {
+				if len(r.songs) == 0 && k.secs == 0 {
 					a.empty("这一周没有听歌记录")
+					a.weekPendingNote(r)
 					return
 				}
 				change := ""
@@ -546,8 +577,11 @@ func (a *app) pastWeekPage() {
 					change = "比前一周 " + d
 				}
 				a.weekFigures(r, k.secs, k.ne, change)
+				a.weekPendingNote(r)
 				a.weekTime(r, &k.days, &k.beforeDays, -1)
-				a.weekRanks(r, list)
+				if len(list) > 0 {
+					a.weekRanks(r, list)
+				}
 				a.weekFacts(r, time.Now())
 				a.weekSection("这周听过的歌", fmt.Sprintf("共 %d 首 · 按播放次数", len(r.songs)))
 			})
@@ -679,9 +713,15 @@ func sameSpanChange(r, last *weekReport, days, lastDays [7]int, ne, lastNE bool,
 // NetEase's figure, and change how it compares, if it can.
 func (a *app) weekFigures(r *weekReport, secs int, ne bool, change string) {
 	a.weekGrid("figures", 200, 4, func() {
-		note := "按实际听的秒数"
+		note := "按播放记录估算"
 		if ne {
-			note = accountSourceName()
+			note = accountSourceName() + "听歌足迹"
+			for _, p := range r.plays {
+				if p.Dev == "" && !p.Told {
+					note += " + 本机补记"
+					break
+				}
+			}
 		}
 		if change != "" {
 			note += " · " + change
@@ -699,11 +739,19 @@ func (a *app) weekFigures(r *weekReport, secs int, ne bool, change string) {
 			}
 			a.weekTile("liked", "红心的歌", fmt.Sprintf("%d 首", liked), fmt.Sprintf("占这周听过的 %d%%", liked*100/max(1, len(r.songs))), nil)
 		}
-		n := r.phone + r.computer
+		n := r.phone + r.computer + r.other
 		value, note := "—", ""
 		if n > 0 {
-			pc := (r.computer*100 + n/2) / n
-			value, note = fmt.Sprintf("电脑 %d%%", pc), fmt.Sprintf("手机 %d%%", 100-pc)
+			pc, phone := (r.computer*100+n/2)/n, (r.phone*100+n/2)/n
+			if r.other == 0 {
+				phone = 100 - pc
+			} else {
+				pc, phone = r.computer*100/n, r.phone*100/n
+			}
+			value, note = fmt.Sprintf("电脑 %d%%", pc), fmt.Sprintf("手机 %d%%", phone)
+			if r.other > 0 {
+				note += fmt.Sprintf(" · 未知 %d%%", max(0, 100-pc-phone))
+			}
 		}
 		a.weekTile("devices", "在哪听", value, note, func() {
 			if n == 0 {
@@ -716,9 +764,18 @@ func (a *app) weekFigures(r *weekReport, secs int, ne bool, change string) {
 				if r.phone > 0 {
 					ui.Box().Style(s.Grow(float32(r.phone)), s.Basis(0), s.Height(8), s.Background(pal.accent.Alpha(0.35)))
 				}
+				if r.other > 0 {
+					ui.Box().Style(s.Grow(float32(r.other)), s.Basis(0), s.Height(8), s.Background(pal.faint))
+				}
 			})
 		})
 	})
+}
+
+func (a *app) weekPendingNote(r *weekReport) {
+	if r.pending > 0 {
+		a.weekNoteKey("pending", fmt.Sprintf("还有 %d 条跨设备最近播放待确认有效性，确认后会计入歌曲统计。", r.pending))
+	}
 }
 
 // weekTime is how long each day was listened to, beside the week before's
@@ -803,8 +860,8 @@ func (a *app) weekTime(r *weekReport, days, last *[7]int, today int) {
 				}
 			}
 			ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
-				weekChip(fmt.Sprintf("最常在 %d 点前后听", peak))
 				if r.count > 0 {
+					weekChip(fmt.Sprintf("最常在 %d 点前后听", peak))
 					weekChip(fmt.Sprintf("夜里（22 点到 5 点）听的占 %d%%", night*100/r.count))
 				}
 			})
@@ -827,7 +884,14 @@ func weekChip(text string) {
 // weekRanks is the week's first ten songs as bars as long as they were
 // played, each playing the week from it; its singers and its albums.
 func (a *app) weekRanks(r *weekReport, tracks []music.Track) {
-	a.weekSection("最常听的歌", "次数 · 听了多久")
+	label := "次数 · 听了多久"
+	for _, p := range r.plays {
+		if p.Dev != "" {
+			label = "次数 · 估算时长"
+			break
+		}
+	}
+	a.weekSection("最常听的歌", label)
 	top := max(1, r.songs[0].Plays)
 	grid(func() int {
 		if a.weekInner() >= 760 {
@@ -998,29 +1062,35 @@ func (a *app) weekFact(key string, icon *ui.SVG, label, value, note string) {
 func (a *app) allListenPage() {
 	tracks := func() []music.Track { return a.ledgerTracks(a.allTracks()) }
 	type data struct {
-		gen, songs, days, ranked int
-		first                    string
-		loading                  bool
-		today                    time.Time
+		gen, netGen, songs, days, ranked int
+		first                            string
+		loading                          bool
+		today                            time.Time
 	}
 	a.toolRows(tracks, true, func() {
 		a.weekHead("全部听歌记录", func() string { return accountSourceName() + "账号的数据 + Cloudy 自己记下的" })
 		by(func() data {
 			a.loadAllListening()
 			l := a.ledger()
-			k := data{gen: l.gen, songs: l.total.Songs, days: l.total.Days, ranked: len(l.all), loading: l.allLoading, today: dayStartOf(time.Now())}
+			for _, w := range l.weeks(time.Now()) {
+				a.loadNetWeek(w)
+			}
+			k := data{gen: l.gen, netGen: l.netGen, songs: l.total.Songs, days: l.total.Days, ranked: len(l.all), loading: l.allLoading, today: dayStartOf(time.Now())}
 			if len(l.all) > 0 {
 				k.first = l.all[0].Track.ID
 			}
 			return k
 		}, func(data) {
 			now, l := time.Now(), a.ledger()
-			days := listenDays(l.plays)
+			days := a.allListeningDays(now)
 			list := tracks()
 			a.allFigures(l, days, now)
 			a.allCalendar(days, l.since, now)
 			a.allRanks(l, list)
-			a.weekNote("「累计听过」和「历史最常听」来自" + accountSourceName() + "账号，含手机上听的；在 Cloudy 里听的，打开「计入" + accountSourceName() + "听歌记录」后才算进去。时长、天数和日历是 Cloudy 自己记下的。")
+			a.weekNote("「累计听过」和「历史最常听」来自" + accountSourceName() + "账号。其余统计涵盖 Cloudy 与跨设备有效播放；有官方周报的时长采用听歌足迹加本机未上报时长，其余按记录估算。")
+			if len(l.pending) > 0 {
+				a.weekNoteKey("pending", fmt.Sprintf("还有 %d 条跨设备最近播放待确认有效性。", len(l.pending)))
+			}
 			if len(list) > 0 {
 				a.weekSection("历史最常听的歌", fmt.Sprintf(accountSourceName()+"「所有时间」排行 · %d 首", len(list)))
 			}
@@ -1033,19 +1103,28 @@ func (a *app) allListenPage() {
 func (a *app) allFigures(l *listenState, days map[int64]int, now time.Time) {
 	secs, songs := 0, map[string]bool{}
 	for i := range l.plays {
-		secs += l.plays[i].Secs
 		songs[playKey(&l.plays[i].Track.Track)] = true
+	}
+	byWeek := make(map[time.Time]int)
+	for at, n := range days {
+		secs += n
+		byWeek[weekStartOf(time.Unix(at, 0))] += n
 	}
 	var best time.Time
 	bestSecs := 0
-	for _, w := range listenWeeks(l.plays, now) {
-		if n := a.report(w).secs; n > bestSecs {
+	for _, w := range l.weeks(now) {
+		if n := byWeek[w]; n > bestSecs {
 			best, bestSecs = w, n
 		}
 	}
 	first := now
 	if len(l.plays) > 0 {
 		first = l.plays[0].at()
+	}
+	for at := range days {
+		if day := time.Unix(at, 0); day.Before(first) {
+			first = day
+		}
 	}
 	span := int(dayStartOf(now).Sub(dayStartOf(first))/(24*time.Hour)) + 1
 	a.weekGrid("all", 300, 2, func() {
@@ -1072,7 +1151,7 @@ func (a *app) allFigures(l *listenState, days map[int64]int, now time.Time) {
 		})
 		grid(just(2)).Key("mine").Style(s.GapX(14), s.GapY(14)).Children(func() {
 			since := time.UnixMilli(l.since).In(beijing)
-			a.weekTile("secs", "Cloudy 记下的时长", weekLength(secs), fmt.Sprintf("逐次记录起算日 %d.%02d.%02d", since.Year(), since.Month(), since.Day()), nil)
+			a.weekTile("secs", "已统计听歌时长", weekLength(secs), fmt.Sprintf("逐次记录起算日 %d.%02d.%02d", since.Year(), since.Month(), since.Day()), nil)
 			a.weekTile("count", "播放次数", groupDigits(len(l.plays))+" 次", groupDigits(len(songs))+" 首不同的歌", nil)
 			a.weekTile("days", "听歌的天数", fmt.Sprintf("%d / %d 天", len(days), span), fmt.Sprintf("最长连续 %d 天", longestStreak(days)), nil)
 			if bestSecs > 0 {

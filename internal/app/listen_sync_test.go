@@ -111,6 +111,7 @@ func TestListenFillsInFromPlayRecord(t *testing.T) {
 	old := listenDir
 	listenDir = func() (string, error) { return dir, nil }
 	t.Cleanup(func() { listenDir = old })
+	t.Cleanup(ledgerWrites.pending.Wait)
 	a := newTestApp()
 	a.profile = &music.Account{ID: "42"}
 	x := fixtureTrack(7, music.Track{Name: "Slow Motion", Duration: 205000})
@@ -137,7 +138,7 @@ func TestListenFillsInFromPlayRecord(t *testing.T) {
 	if err != nil || len(listens) != len(record) || *asked != 1 {
 		t.Fatalf("fetched %d, asked %d, %v", len(listens), *asked, err)
 	}
-	a.mergeListens(listens)
+	a.mergeListening(listens, nil)
 	got := a.listen.plays
 	if len(got) != 5 {
 		t.Fatalf("ledger %+v", got)
@@ -182,7 +183,7 @@ func TestListenFillsInFromPlayRecord(t *testing.T) {
 	// Asked again, nothing changes; and a sync from the latest play reads
 	// back a day, not all of it.
 	gen := a.listen.gen
-	a.mergeListens(listens)
+	a.mergeListening(listens, nil)
 	if a.listen.gen != gen {
 		t.Fatal("a second merge changed the ledger")
 	}

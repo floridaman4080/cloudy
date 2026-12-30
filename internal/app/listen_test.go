@@ -57,8 +57,8 @@ func TestListenWeekIsBeijings(t *testing.T) {
 	}
 }
 
-// What NetEase's recent plays add: the other devices' plays, once each;
-// not Cloudy's own, which it told NetEase of as it ended them.
+// The recent list alone only supplies candidates, which a second refresh
+// keeps once without increasing the confirmed playback count.
 func TestListenFillsInOtherDevices(t *testing.T) {
 	song := fixtureTrack(7, music.Track{Name: "Slow Motion", Duration: 205000})
 	other := fixtureTrack(8, music.Track{Name: "風になる", Duration: 249000})
@@ -73,13 +73,13 @@ func TestListenFillsInOtherDevices(t *testing.T) {
 		// An episode is not a song.
 		{Track: fixtureTrack(9, music.Track{EpisodeID: "3"}), At: start.UnixMilli(), Device: "iphone"},
 	}
-	added := newPlays([]listenEntry{ours}, recent)
-	if len(added) != 2 || added[0].Dev != "android" || added[0].Secs != 205 || added[1].Track.ID != "8" {
-		t.Fatalf("added %+v", added)
+	confirmed, pending := reconcileListening([]listenEntry{ours}, nil, nil, recent)
+	if len(confirmed) != 1 || len(pending) != 3 {
+		t.Fatalf("confirmed %+v, pending %+v", confirmed, pending)
 	}
 	// Asked again, nothing is new.
-	if again := newPlays(append([]listenEntry{ours}, added...), recent); len(again) != 0 {
-		t.Fatalf("again %+v", again)
+	if again, waiting := reconcileListening(confirmed, pending, nil, recent); !reflect.DeepEqual(again, confirmed) || !reflect.DeepEqual(waiting, pending) {
+		t.Fatalf("again %+v, waiting %+v", again, waiting)
 	}
 }
 

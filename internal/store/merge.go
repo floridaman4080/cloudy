@@ -36,6 +36,9 @@ func mergeListening(current, old []ListenEntry, since time.Time) []ListenEntry {
 	out := mergeEntries(current, old, func(e ListenEntry) playID {
 		// The old log keyed online plays by ID and local plays by path.
 		id := playID{Track: e.Track.Key(), At: e.At, Dev: e.Dev}
+		if e.DevID != "" {
+			id.Dev = "id:" + e.DevID
+		}
 		if e.Track.Source == music.Local && e.Track.LocalPath != "" {
 			id.Track, id.Path = music.TrackKey{}, e.Track.LocalPath
 		}
@@ -44,6 +47,10 @@ func mergeListening(current, old []ListenEntry, since time.Time) []ListenEntry {
 		return exists || since.IsZero() || e.At > since.UnixMilli()
 	}, func(a, b ListenEntry) ListenEntry {
 		a.Told = a.Told || b.Told
+		if a.Platform == "" {
+			a.Platform = b.Platform
+		}
+		a.Detailed = a.Detailed || b.Detailed
 		return a
 	})
 	slices.SortStableFunc(out, func(a, b ListenEntry) int { return cmp.Compare(a.At, b.At) })

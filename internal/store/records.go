@@ -125,13 +125,15 @@ type ListeningMeta struct {
 }
 
 type ListenEntry struct {
-	Track StoredTrack `json:"t"`
-	At    int64       `json:"at"` // Unix milliseconds
-	Secs  int         `json:"s"`
-	Dev   string      `json:"d,omitempty"`
-	DevID string      `json:"di,omitempty"`
-	Src   string      `json:"src,omitempty"` // Where playback started in the app.
-	Told  bool        `json:"n,omitempty"`
+	Track    StoredTrack `json:"t"`
+	At       int64       `json:"at"` // Unix milliseconds
+	Secs     int         `json:"s"`
+	Dev      string      `json:"d,omitempty"`
+	DevID    string      `json:"di,omitempty"`
+	Platform string      `json:"platform,omitempty"`
+	Detailed bool        `json:"detailed,omitempty"`
+	Src      string      `json:"src,omitempty"` // Where playback started in the app.
+	Told     bool        `json:"n,omitempty"`
 }
 
 type NetWeek struct {

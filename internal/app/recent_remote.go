@@ -185,4 +185,7 @@ func (a *app) recentAnswered(gen int, plays []music.Play, err error) {
 	}
 	r.remote, r.err, r.synced = plays, "", time.Now()
 	r.invalidate()
+	// Use the fresh account snapshot for the report as well. The normal
+	// listening sync fetches the detailed events and checks their validity.
+	a.syncListeningWithRecent(true, plays)
 }

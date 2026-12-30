@@ -141,7 +141,7 @@ func uploadJobV2(job legacy.UploadJob) UploadJob { return UploadJob(job) }
 
 func listeningV2(in []legacy.ListenEntry) []ListenEntry {
 	return convertSlice(in, func(e legacy.ListenEntry) ListenEntry {
-		return ListenEntry{track(e.Track), e.At, e.Secs, e.Dev, e.DevID, e.Src, e.Told}
+		return ListenEntry{Track: track(e.Track), At: e.At, Secs: e.Secs, Dev: e.Dev, DevID: e.DevID, Platform: e.Platform, Detailed: e.Detailed, Src: e.Src, Told: e.Told}
 	})
 }
 

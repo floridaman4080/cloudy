@@ -8,8 +8,8 @@ import (
 	"github.com/nya-owo/cloudy/internal/music"
 )
 
-// A week's length is NetEase's only when it was told of every play Cloudy
-// kept of it: otherwise its figure would leave out what was heard here.
+// A week's length is NetEase's account-wide total plus only the time
+// Cloudy heard locally without telling NetEase.
 func TestWeekHeardTakesNetEaseWhenToldOfAll(t *testing.T) {
 	dir := t.TempDir()
 	old := listenDir
@@ -44,11 +44,11 @@ func TestWeekHeardTakesNetEaseWhenToldOfAll(t *testing.T) {
 		t.Fatalf("kept %+v", w)
 	}
 
-	// A play NetEase was not told of puts the week back on the ledger.
+	// A play NetEase was not told of adds just its actual seconds.
 	withPlays(a, phone, here)
 	a.listen.netWeeks = readNetWeeks(42)
 	a.untold(neteaseRef(2))
-	if secs, _, ne := a.weekHeard(a.report(sun)); ne || secs != 300 {
+	if secs, days, ne := a.weekHeard(a.report(sun)); !ne || secs != 65*60+200 || days[0] != 180 || days[1] != 3920 {
 		t.Fatalf("after a failed telling: %d %v", secs, ne)
 	}
 }

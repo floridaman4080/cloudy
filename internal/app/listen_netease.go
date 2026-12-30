@@ -12,11 +12,9 @@ import (
 	"github.com/nya-owo/cloudy/internal/store"
 )
 
-// How long a week was listened to, and each of its days, are NetEase's
-// 听歌足迹 figures where they are whole: when every song Cloudy played that
-// week was told to NetEase. A week with plays it was not told of (the
-// setting off, offline, a file of this computer, an older Cloudy) keeps to
-// the ledger, which has them all.
+// A week's duration uses NetEase's account-wide listening figures, plus
+// Cloudy's own actual time for plays not counted by NetEase. The remote
+// record exposes song lengths, not the seconds actually listened to.
 
 // weekMinutes asks the account's source for a week's figures; tests
 // replace it.
@@ -44,22 +42,11 @@ const (
 	netPastEvery = 6 * time.Hour
 )
 
-// allTold reports whether NetEase was told of every play Cloudy kept of the
-// week itself.
-func allTold(plays []listenEntry) bool {
-	for i := range plays {
-		if plays[i].Dev == "" && !plays[i].Told {
-			return false
-		}
-	}
-	return true
-}
-
 // weekHeard is how long r's week was listened to, in seconds, all told and
-// each day, and whether these are NetEase's figures. It asks NetEase for
-// them if need be, showing the ledger's until they come.
+// each day, using NetEase's figures plus local unreported playback when
+// available. The ledger is the estimated fallback while offline.
 func (a *app) weekHeard(r *weekReport) (secs int, days [7]int, fromNetEase bool) {
-	if a.profile == nil || !allTold(r.plays) {
+	if a.profile == nil {
 		return r.secs, r.days, false
 	}
 	a.loadNetWeek(r.start)
@@ -67,11 +54,58 @@ func (a *app) weekHeard(r *weekReport) (secs int, days [7]int, fromNetEase bool)
 	if !w.OK {
 		return r.secs, r.days, false
 	}
+	secs, days = netWeekHeard(r, w)
+	return secs, days, true
+}
+
+func netWeekHeard(r *weekReport, w netWeek) (secs int, days [7]int) {
 	for i, m := range w.Days {
 		days[i] = m * 60
-		secs += m * 60
+		secs += days[i]
 	}
-	return secs, days, true
+	for _, p := range r.plays {
+		if p.Dev != "" || p.Told {
+			continue
+		}
+		day := int(dayStartOf(p.at()).Sub(r.start) / (24 * time.Hour))
+		if day >= 0 && day < len(days) {
+			days[day] += p.Secs
+			secs += p.Secs
+		}
+	}
+	return secs, days
+}
+
+// allListeningDays uses the same figures as the weekly views wherever a
+// weekly account report is available. The calendar only shows days that
+// have positive listening time.
+func (a *app) allListeningDays(now time.Time) map[int64]int {
+	l := a.ledger()
+	days := listenDays(l.plays)
+	for _, start := range l.weeks(now) {
+		if w := l.netWeeks[start.Unix()]; w.OK {
+			_, week := netWeekHeard(a.report(start), w)
+			for i, n := range week {
+				key := start.AddDate(0, 0, i).Unix()
+				if n > 0 {
+					days[key] = n
+				} else {
+					delete(days, key)
+				}
+			}
+		}
+	}
+	return days
+}
+
+func (a *app) refreshWeekListening(start time.Time) {
+	a.syncListening(true)
+	l := a.ledger()
+	if w, ok := l.netWeeks[start.Unix()]; ok {
+		w.at = time.Time{}
+		l.netWeeks[start.Unix()] = w
+	}
+	a.loadNetWeek(start)
 }
 
 // loadNetWeek asks NetEase for the week from start, unless asked a while
@@ -108,6 +142,9 @@ func (a *app) gotNetWeek(start time.Time, days [7]int, ok bool, err error) {
 	if err != nil {
 		log.Printf("listening: week figures: %v", err)
 	} else if ok {
+		if !w.OK || w.Days != days {
+			l.netGen++
+		}
 		w.Days, w.OK = days, true
 	}
 	if l.netWeeks == nil {

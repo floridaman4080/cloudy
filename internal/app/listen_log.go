@@ -27,8 +27,8 @@ import (
 // Sunday to Saturday by Beijing's clock, its days turning at Beijing's
 // midnight.
 //
-// How long a week was listened to comes from NetEase where it was told of
-// every play (listen_netease.go).
+// Weekly time comes from NetEase plus unreported local listening
+// (listen_netease.go).
 
 // listenEntry is one play of a song.
 type listenEntry struct {
@@ -44,6 +44,11 @@ type listenEntry struct {
 	// DevID is the device's in NetEase's full play record, for the plays
 	// filled in from it; and only for them.
 	DevID string `json:"di,omitempty"`
+	// Platform is the OS corroborated by the recent-play endpoint. Dev and
+	// DevID retain the detailed record's identity across refreshes.
+	Platform string `json:"platform,omitempty"`
+	// Detailed distinguishes a full record even when the service omits its device ID.
+	Detailed bool `json:"detailed,omitempty"`
 	// Src is where Cloudy played it from (listenSources), if known.
 	Src string `json:"src,omitempty"`
 	// Told says NetEase was told of this play of Cloudy's, in a way it
@@ -56,17 +61,20 @@ func (e *listenEntry) at() time.Time { return time.UnixMilli(e.At) }
 // listenState is the signed-in account's ledger, and NetEase's figures of
 // all their listening.
 type listenState struct {
-	uid    int64
-	loaded bool
-	plays  []listenEntry // all of them, the earliest first
+	uid       int64
+	loaded    bool
+	plays     []listenEntry   // all of them, the earliest first
+	pending   []listenEntry   // recent plays whose effective status is still unknown
+	discarded map[playID]bool // removals which an older disk snapshot must not restore
 	// since is when Cloudy began keeping the account's plays, Unix ms.
 	// Earlier plays can still contribute, but coverage is uncertain.
 	since int64
 	gen   int // changes with every play kept, for what is worked out from them
 
-	syncAt  time.Time // when NetEase's play record was last asked for
-	syncing bool
-	ticking bool // a sync every listenSyncEvery is set up
+	syncAt     time.Time // when NetEase's play record was last asked for
+	syncing    bool
+	fullSynced bool // reconcile the available history once each account session
+	ticking    bool // a sync every listenSyncEvery is set up
 
 	// src is where the queue playing came from, and srcGen the player's
 	// queue it is of.
@@ -83,6 +91,7 @@ type listenState struct {
 	// NetEase's figures of the weeks, by week start (listen_netease.go).
 	netWeeks   map[int64]netWeek
 	netLoading bool
+	netGen     int
 
 	reports map[int64]*weekReport // worked out, by week start, for gen
 	repGen  int
@@ -95,9 +104,6 @@ const (
 	// listenSyncEvery is how often other devices' plays are filled in while
 	// Cloudy runs.
 	listenSyncEvery = 20 * time.Minute
-	// listenSame is how close a play NetEase lists comes to one Cloudy kept
-	// of the same song for both to be the one: Cloudy's own, told to it.
-	listenSame = 15 * time.Minute
 )
 
 // weekStartOf is the Sunday, Beijing's midnight, of the week t is in: the
@@ -151,6 +157,7 @@ func (a *app) ledger() *listenState {
 		writeLedgerMeta(uid, since)
 	}
 	l.plays, l.since = plays, since
+	l.pending = readPendingListens(uid)
 	l.netWeeks = readNetWeeks(uid)
 	l.gen++
 	return l
@@ -194,6 +201,10 @@ func readLedger(uid int64) ([]listenEntry, int64) {
 			id := idOf(&week[i])
 			if j, ok := have[id]; ok {
 				plays[j].Told = plays[j].Told || week[i].Told
+				if plays[j].Platform == "" {
+					plays[j].Platform = week[i].Platform
+				}
+				plays[j].Detailed = plays[j].Detailed || week[i].Detailed
 				continue
 			}
 			have[id] = len(plays)
@@ -354,7 +365,13 @@ type playID struct {
 	dev  string
 }
 
-func idOf(e *listenEntry) playID { return playID{playKey(&e.Track.Track), e.At, e.Dev} }
+func idOf(e *listenEntry) playID {
+	dev := e.Dev
+	if e.DevID != "" {
+		dev = "id:" + e.DevID
+	}
+	return playID{playKey(&e.Track.Track), e.At, dev}
+}
 
 // saveLedgerWeeks writes the weeks named of the signed-in account's ledger.
 // What a week's file holds that the ledger has not, another copy of Cloudy
@@ -363,7 +380,16 @@ func idOf(e *listenEntry) playID { return playID{playKey(&e.Track.Track), e.At, 
 // let go of on purpose.
 func (a *app) saveLedgerWeeks(weeks map[int64]bool, dropped map[playID]bool) {
 	l := a.ledger()
-	if lost := missingFromWeeks(l.uid, l.plays, weeks, dropped); len(lost) > 0 {
+	if l.discarded == nil && len(dropped) > 0 {
+		l.discarded = make(map[playID]bool)
+	}
+	for id := range dropped {
+		l.discarded[id] = true
+	}
+	for _, p := range l.plays {
+		delete(l.discarded, idOf(&p))
+	}
+	if lost := missingFromWeeks(l.uid, l.plays, weeks, l.discarded); len(lost) > 0 {
 		ledgerNote(l.uid, "week files held %d plays the ledger had not; kept", len(lost))
 		l.plays = append(l.plays, lost...)
 		sortPlays(l.plays)
@@ -600,15 +626,19 @@ func fetchListens(since time.Time) ([]music.Listen, error) {
 	return out, nil
 }
 
-// syncListening fills in the plays of the listener's other devices from
-// NetEase's full play record: at once if now, else if the last was a while
-// ago. It goes on every listenSyncEvery while Cloudy runs.
-func (a *app) syncListening(now bool) {
+// syncListening refreshes the two account views together. The recent list
+// supplies OS information and candidates; only the detailed record can
+// establish whether a remote play was effective.
+func (a *app) syncListening(force bool) {
+	a.syncListeningWithRecent(force, nil)
+}
+
+func (a *app) syncListeningWithRecent(force bool, recent []music.Play) {
 	if a.profile == nil {
 		return
 	}
 	l := a.ledger()
-	if l.syncing || (!now && time.Since(l.syncAt) < listenSyncEvery) {
+	if l.syncing || (!force && time.Since(l.syncAt) < listenSyncEvery) {
 		return
 	}
 	if !l.ticking && a.win != nil {
@@ -625,195 +655,70 @@ func (a *app) syncListening(now bool) {
 	l.syncing, l.syncAt = true, time.Now()
 	uid, gen := l.uid, a.accountGen
 	since := time.Time{}
-	if at := latestListen(l.plays); at > 0 {
-		since = time.UnixMilli(at).Add(-listensOverlap)
+	// The first sync also repairs records previously suppressed by the
+	// broad same-song window. Later syncs overlap the whole recent list.
+	if l.fullSynced {
+		if at := latestListen(l.plays); at > 0 {
+			since = time.UnixMilli(at).Add(-listensOverlap)
+		}
 	}
 	go func() {
-		listens, err := fetchListens(since)
-		var recent []music.Play
-		if err != nil {
-			log.Printf("listening: play record: %v", err)
+		if recent == nil {
+			var err error
 			recent, err = recentPlaysFor()
+			if err != nil {
+				log.Printf("listening: recent plays: %v", err)
+				recent = nil
+			}
 		}
+		if !since.IsZero() {
+			for _, p := range recent {
+				if p.At > 0 {
+					if at := time.UnixMilli(p.At).Add(-listensOverlap); at.Before(since) {
+						since = at
+					}
+				}
+			}
+		}
+		listens, err := fetchListens(since)
 		a.post(func() {
 			l := &a.listen
 			if gen != a.accountGen || l.uid != uid {
 				return
 			}
 			l.syncing = false
-			switch {
-			case err != nil:
-				log.Printf("listening: recent plays: %v", err)
-			case listens != nil:
-				a.mergeListens(listens)
-			default:
-				a.mergeRecent(recent)
+			if err != nil {
+				log.Printf("listening: play record: %v", err)
+				listens = nil
+			} else {
+				l.fullSynced = true
 			}
+			a.mergeListening(listens, recent)
 		})
 	}()
 }
 
-// latestListen is when the latest play filled in from NetEase's play
-// record was, Unix ms, or 0.
+// latestListen gives the most recent confirmed remote play in the ledger.
 func latestListen(plays []listenEntry) int64 {
 	for i := len(plays) - 1; i >= 0; i-- {
-		if plays[i].DevID != "" {
+		if plays[i].isDetailed() {
 			return plays[i].At
 		}
 	}
 	return 0
 }
 
-// mergeListens makes the ledger's plays of other devices NetEase's play
-// record, over the time listens (the latest first, read back without a
-// gap) covers: those it has not, filled in before from its recent plays
-// or since taken off it, go; those it has come in. Cloudy's own stay, and
-// so do plays older than listens.
-func (a *app) mergeListens(listens []music.Listen) {
-	l := a.ledger()
-	if len(listens) == 0 {
-		return
-	}
-	from := listens[len(listens)-1].At
-	added := newListens(l.plays, listens)
-	keep := map[playID]bool{}
-	for i := range added {
-		keep[idOf(&added[i])] = true
-	}
-	for _, r := range listens {
-		if r.Effective {
-			keep[playID{playKey(&r.Track), r.At, listenDev(r)}] = true
-		}
-	}
-	var dropped []listenEntry
-	plays := l.plays[:0:0]
-	for _, p := range l.plays {
-		if p.Dev != "" && p.At > from && !keep[idOf(&p)] {
-			dropped = append(dropped, p)
-			continue
-		}
-		plays = append(plays, p)
-	}
-	if len(added) == 0 && len(dropped) == 0 {
-		return
-	}
-	l.plays = append(plays, added...)
-	sortPlays(l.plays)
-	l.gen++
-	gone := map[playID]bool{}
-	for i := range dropped {
-		gone[idOf(&dropped[i])] = true
-	}
-	weeks := weeksOf(added)
-	for w := range weeksOf(dropped) {
-		weeks[w] = true
-	}
-	if len(dropped) > 0 {
-		ledgerNote(l.uid, "play record: %d plays in, %d filled in before taken out", len(added), len(dropped))
-	}
-	a.saveLedgerWeeks(weeks, gone)
-}
-
-// listenDev is what the ledger calls the device of a play of NetEase's
-// play record.
+// listenDev keeps the detailed endpoint's device category as its identity.
 func listenDev(r music.Listen) string {
 	if r.Kind == "" {
+		// The detailed endpoint occasionally supplies an OS as its name
+		// even without a recognized icon. Accept an explicit OS only.
+		if deviceClass(r.Device) != listenDeviceUnknown {
+			return strings.ToLower(strings.TrimSpace(r.Device))
+		}
 		return "other"
 	}
 	return r.Kind
-}
-
-// newListens is the plays of listens the ledger should have that plays has
-// not: songs heard 30 seconds or more, on another device than Cloudy.
-func newListens(plays []listenEntry, listens []music.Listen) []listenEntry {
-	seen := map[playID]bool{}
-	ours := map[music.Ref][]listenEntry{}
-	for _, p := range plays {
-		if p.Dev != "" {
-			seen[idOf(&p)] = true
-		} else {
-			ours[p.Track.Ref()] = append(ours[p.Track.Ref()], p)
-		}
-	}
-	var out []listenEntry
-	for _, r := range listens {
-		t := r.Track
-		if !r.Effective || !countsAsSong(&t) || t.Source == music.Local {
-			continue
-		}
-		e := listenEntry{Track: keptTrack(t), At: r.At, Secs: int(t.Duration / 1000), Dev: listenDev(r), DevID: r.DeviceID}
-		id := idOf(&e)
-		if seen[id] || isOurs(ours[t.Ref()], e.At) {
-			continue
-		}
-		seen[id] = true
-		out = append(out, e)
-	}
-	return out
-}
-
-// isOurs reports whether NetEase's play of a song at at is one of ours,
-// the plays Cloudy kept of it, that Cloudy told NetEase of.
-func isOurs(ours []listenEntry, at int64) bool {
-	for _, o := range ours {
-		end := o.At + int64(o.Secs)*1000
-		if at >= o.At-int64(time.Minute/time.Millisecond) && at <= end+int64(listenSame/time.Millisecond) {
-			return true
-		}
-	}
-	return false
-}
-
-// mergeRecent adds the plays recent lists that the ledger has not.
-func (a *app) mergeRecent(recent []music.Play) {
-	l := a.ledger()
-	added := newPlays(l.plays, recent)
-	if len(added) == 0 {
-		return
-	}
-	l.plays = append(l.plays, added...)
-	sortPlays(l.plays)
-	l.gen++
-	a.saveLedgerWeeks(weeksOf(added), nil)
-}
-
-// newPlays is the plays recent lists that are not in plays yet: neither
-// filled in before, nor Cloudy's own, which it told NetEase of.
-func newPlays(plays []listenEntry, recent []music.Play) []listenEntry {
-	type key struct {
-		song music.Ref
-		at   int64
-	}
-	seen := map[key]bool{}
-	ours := map[music.Ref][]listenEntry{}
-	for _, p := range plays {
-		if p.Dev != "" {
-			seen[key{p.Track.Ref(), p.At}] = true
-		} else {
-			ours[p.Track.Ref()] = append(ours[p.Track.Ref()], p)
-		}
-	}
-	var out []listenEntry
-	for _, r := range recent {
-		t := r.Track
-		if !countsAsSong(&t) || t.Source == music.Local {
-			continue
-		}
-		at := r.At
-		if seen[key{t.Ref(), at}] {
-			continue
-		}
-		if isOurs(ours[t.Ref()], at) {
-			continue
-		}
-		dev := strings.ToLower(r.Device)
-		if dev == "" {
-			dev = "other"
-		}
-		seen[key{t.Ref(), at}] = true
-		out = append(out, listenEntry{Track: keptTrack(t), At: at, Secs: int(t.Duration / 1000), Dev: dev})
-	}
-	return out
 }
 
 // These ask the account's source for its figures of all the listener's
@@ -895,7 +800,7 @@ func weekRecords(week []listenEntry) ([]store.ListenEntry, []listenEntry) {
 	var current []store.ListenEntry
 	var old []listenEntry
 	for _, e := range week {
-		current = append(current, store.ListenEntry{Track: store.StoredTrack(e.Track), At: e.At, Secs: e.Secs, Dev: e.Dev, DevID: e.DevID, Src: e.Src, Told: e.Told})
+		current = append(current, store.ListenEntry{Track: store.StoredTrack(e.Track), At: e.At, Secs: e.Secs, Dev: e.Dev, DevID: e.DevID, Platform: e.Platform, Detailed: e.Detailed, Src: e.Src, Told: e.Told})
 		if legacy.Storable(e.Track.Track) {
 			old = append(old, e)
 		}
@@ -914,7 +819,7 @@ func readWeek(path string) []listenEntry {
 	var current []store.ListenEntry
 	if store.ReadJSON(store.Path(path), &current) == nil {
 		for _, e := range current {
-			week = append(week, listenEntry{legacy.Saved(e.Track), e.At, e.Secs, e.Dev, e.DevID, e.Src, e.Told})
+			week = append(week, listenEntry{Track: legacy.Saved(e.Track), At: e.At, Secs: e.Secs, Dev: e.Dev, DevID: e.DevID, Platform: e.Platform, Detailed: e.Detailed, Src: e.Src, Told: e.Told})
 		}
 	}
 	return week

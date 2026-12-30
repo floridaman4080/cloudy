@@ -27,10 +27,10 @@ type nameStat struct {
 	Cover string
 }
 
-// weekReport is one week of the ledger, Monday to Sunday by Beijing's
+// weekReport is one week of the ledger, Sunday to Saturday by Beijing's
 // clock.
 type weekReport struct {
-	start time.Time // Monday, Beijing's midnight
+	start time.Time // Sunday, Beijing's midnight
 	plays []listenEntry
 
 	secs  int // heard, all told
@@ -38,11 +38,12 @@ type weekReport struct {
 	songs []songStat
 	list  []music.Track // the songs' tracks, made once
 	// artists and albums, the most played first.
-	artists, albums []nameStat
-	days            [7]int  // seconds heard each day
-	hours           [24]int // plays by the hour they started, on this computer's clock
-	phone, computer int
-	sources         []nameStat // where Cloudy's plays came from, the most first
+	artists, albums        []nameStat
+	days                   [7]int  // seconds heard each day
+	hours                  [24]int // plays by the hour they started, on this computer's clock
+	phone, computer, other int
+	pending                int        // recent observations awaiting an effective-play decision
+	sources                []nameStat // where Cloudy's plays came from, the most first
 	// late is the play that started latest at night, if one did after 22:00.
 	late *listenEntry
 	// loop is the song played most in one day, on loopDay, if twice or more.
@@ -56,7 +57,7 @@ type weekReport struct {
 	partial bool
 }
 
-// end is the Monday after the week.
+// end is the Sunday after the week.
 func (r *weekReport) end() time.Time { return r.start.AddDate(0, 0, 7) }
 
 // weekTracks is r's songs, the most played first, made once with what
@@ -167,10 +168,13 @@ func buildReport(all []listenEntry, start time.Time, since int64) *weekReport {
 				r.late = e
 			}
 		}
-		if isPhone(e.Dev) {
+		switch playDeviceClass(*e) {
+		case listenDevicePhone:
 			r.phone++
-		} else {
+		case listenDeviceComputer:
 			r.computer++
+		default:
+			r.other++
 		}
 		if e.Dev == "" && e.Src != "" {
 			sources[e.Src]++
@@ -285,6 +289,8 @@ func (a *app) report(start time.Time) *weekReport {
 		return r
 	}
 	r := buildReport(l.plays, start, l.since)
+	r.pending = len(weekPlays(l.pending, start, r.end()))
+	r.partial = r.partial || r.pending > 0
 	l.reports[start.Unix()] = r
 	return r
 }
@@ -300,7 +306,17 @@ func listenWeeks(all []listenEntry, now time.Time) []time.Time {
 	for w := weekStartOf(all[0].at()); !w.After(last); w = w.AddDate(0, 0, 7) {
 		out = append(out, w)
 	}
+	if len(out) == 0 {
+		return []time.Time{last}
+	}
 	return out
+}
+
+func (l *listenState) weeks(now time.Time) []time.Time {
+	if len(l.pending) > 0 && (len(l.plays) == 0 || l.pending[0].At < l.plays[0].At) {
+		return listenWeeks(l.pending, now)
+	}
+	return listenWeeks(l.plays, now)
 }
 
 // listenDays is the seconds heard each of Beijing's days, by its start.
