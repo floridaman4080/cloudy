@@ -1,12 +1,12 @@
 # Cloudy 跨设备播放 · 交接文档
 
-> **当前状态：功能代码和打包流程已推送，完整试用包和实机验收待完成。**
+> **当前状态（2026-12-30）：test.3、test.4、test.5 已在 Windows x64 完整编译打包；test.5 已推送，手机强退后重新打开的自动同步待实机验收。**
 >
 > - 仓库：[floridaman4080/cloudy](https://github.com/floridaman4080/cloudy)（fork 自 `nya-owo/cloudy`）
 > - 分支：[feature/cross-device-connect](https://github.com/floridaman4080/cloudy/tree/feature/cross-device-connect)
-> - 已验证的功能提交：`1c2f035`（运行时打包）、`4c81057`（设备面板、续播状态机和测试）
-> - 上一个可用的试用版：`trial/1.5.6-test.2`（`f052f18`），包含跨设备最近播放
-> - 本轮交付目标：独立的 **Cloudy 1.5.6-test.3 Windows x64 试用 ZIP**，供用户做 Windows 和手机联调
+> - 最新功能提交：`2f3744d`（test.5，同步模式自动接管与恢复），包含 `5c71465`（test.4，自动切歌修复）、`d33a8ba`（test.3），以及此前 test.1 / test.2 的功能
+> - 当前试用包：**Cloudy-1.5.6-test.5-windows-x64.zip**（本地已构建，完整运行时，见第 3.4 节）
+> - GitHub 已推送 test.4 和 test.5 的源码，暂未创建 PR，也未上传试用 ZIP
 
 ## 一分钟看懂
 
@@ -20,9 +20,9 @@
 - 手机 → 小号方向的播放/暂停/进度实时事件也能收到
 - **暂停状态下**调整进度未生效；用户表示第一版不要求
 
-**当前代码状态**：播放栏的设备面板已接入，提供本机、手机和同步三种模式。双向续播在确认目标端就绪后才暂停源端，使用请求 ID 对应指令确认，并处理失败恢复、重连和迟到事件。Windows x64 的安装包、更新归档和便携试用包使用同一套运行时准备脚本。
+**当前代码状态**：播放栏的设备面板已接入，提供本机、手机和同步三种模式。双向续播在确认目标端就绪后才暂停源端，使用请求 ID 对应指令确认，并处理失败恢复、重连和迟到事件。test.5 在手机不继续切歌时保持同步模式，由 Cloudy 接管自然切歌，将最新队列、歌曲和进度交给房间，手机恢复后自动对齐。Windows x64 的安装包、更新归档和便携试用包使用同一套运行时准备脚本。
 
-**下一步**：取得官方 Windows x64 NIM 原生 SDK，运行第 5 节的打包脚本，生成完整 ZIP。云端上次访问 SDK 下载目录 `admin.netease.im` 时收到代理 403。主程序已从干净的 `4c81057` 提交交叉编译，完整 ZIP 和集成后的手机联调仍待完成。
+**下一步**：使用 test.5 完整试用包验收手机与 Cloudy 双向续播，以及手机强退、Cloudy 连续自动切歌、手机重新打开自动同步这条完整链路。此前云端遇到的 SDK 下载 403 已在本地 Windows 构建环境解决。三个试用包均已成功解压并验证运行时加载。若服务端已经结束原「一起听」房间，仍需重新提供邀请链接。
 
 ---
 
@@ -65,13 +65,14 @@
 
 结论：**方案 B 具备实现 Cloudy 跨设备同步播放的技术基础**；必须使用独立小号 + NIM 实时通道；同账号不可靠。
 
-### 1.4 第一版已实现的功能（1.5.6-test.3）
+### 1.4 第一版已实现的功能（test.3，持续更新至 test.5）
 
 - [x] 小号一次扫码绑定（凭据保存到系统凭据存储，之后自动复用）
 - [x] 手机主账号创建「一起听」房间后，在 Cloudy 粘贴邀请链接连接（第一版保留手动步骤；自动连接手机以后再做）
 - [x] 手机 ↔ Cloudy 双向切换续播
 - [x] 两端同步播放模式
 - [x] 断线检测、恢复连接和播放状态校对
+- [x] 手机不推进队列时自动接管切歌，继续保持同步模式并在原房间恢复后自动同步（test.5，实机待验收）
 - [x] 保留此前 1.5.6-test.2 的最近播放、1.5.6-test.1 的相似歌曲漫游与不感兴趣功能
 
 勾选表示代码已实现。自动化验证和实机验收分别见第 3.4 节与第 4 节。
@@ -87,7 +88,10 @@ Windows x64 检测到完整运行时后，底部播放栏显示「跨设备播�
 - **在本机播放（local / 手机 → Cloudy）**：在 Cloudy 加载手机队列和当前曲目。若手机正在播放，收到手机暂停确认后，Cloudy 从确认的进度继续播放。手机原本暂停时，Cloudy 接续到暂停状态。
 - **在手机播放（phone / Cloudy → 手机）**：将 Cloudy 的队列和播放状态交给手机，收到本次转移的确认后才暂停 Cloudy。
 - **同步播放（sync）**：两端同时播放同一首歌，实时同步播放/暂停/切歌/进度
-  - 选一个设备负责歌曲结束后的自动切歌，避免双端重复触发切歌。当前实现以**手机端为主**：Cloudy 自然播完一首时会先暂停本机，等手机推进队列；Cloudy 用户手动切歌/换队列则把新队列同步给手机
+  - 正常情况下由**手机端为主**推进曲目（test.3 的原始策略），避免双端重复自动切歌。Cloudy 用户手动切歌/换队列会将新队列同步给手机。
+  - test.4 增加自然结束后的约 4 秒等待上限。手机断开或迟迟不切歌时，代码设计为切回本机模式继续播放。
+  - test.5 将接管行为改为保留 sync 模式。连接已断时立即接管，房间仍显示连接时先等待约 4 秒。Cloudy 接管后按现有播放模式推进后续曲目，并在控制端可通信时发布房间队列和播放状态。手机追上当前状态或从当前曲目切歌后，恢复双向跟随。
+  - 原房间暂不可用时本机继续播放，侧车等待同一房间恢复。若网易云服务端已彻底结束房间，则需要新邀请，重新加入后仍可从本机当前状态继续同步。
   - 播放时间出现明显偏差时再校准进度（当前阈值见 3.3）
 - **已知限制**：暂停状态下的精确 seek 不生效，第一版不要求；切换后若希望精确续播，要处理这个限制或接受偏差
 
@@ -96,7 +100,7 @@ Windows x64 检测到完整运行时后，底部播放栏显示「跨设备播�
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
 | 第一阶段 | 接着听其他设备上的歌曲（最近播放 API） | ✅ 已完成：`6e300c9`、`f052f18`，试用版 1.5.6-test.2 |
-| 第二阶段 | 精确进度同步、播放控制 | 代码和自动化验证已完成，等待完整试用包和手机联调 |
+| 第二阶段 | 精确进度同步、播放控制 | test.3–test.5 完整试用包已完成，手机保持运行时的自动同步切歌已由用户观察确认；双向续播完整矩阵及 test.5 强退恢复待手机联调 |
 | 第三阶段 | 自动发现与管理多个设备 | 计划：扩展当前的本机和手机面板 |
 | 第四阶段 | 跨网络控制、多设备同步 | 计划：WebSocket 同步服务 |
 
@@ -142,6 +146,9 @@ Windows x64 检测到完整运行时后，底部播放栏显示「跨设备播�
 - `aff752b` 初版交接文档，也是云端回归对比的基线
 - `1c2f035` Windows x64 运行时打包流程和试用说明
 - `4c81057` 设备面板、续播与重连状态机、Go 和 Node 回归测试
+- `d33a8ba` 更新交接文档，Windows 本地完整 test.3 试用包使用该干净提交
+- `5c71465` test.4：手机未自动切歌时，Cloudy 等待约 4 秒后回到本机连续播放
+- `2f3744d` test.5：保持同步模式、自动接管本地队列并恢复手机同步，包含 Go / Node 回归测试
 
 ### 3.2 文件与职责
 
@@ -149,12 +156,12 @@ Windows x64 检测到完整运行时后，底部播放栏显示「跨设备播�
 | --- | --- |
 | `internal/connect/client.go` | 启动 `<exe 目录>/connect-runtime/node.exe controller.mjs`；stdin 发 JSON 指令，stdout 解析 `PROBE <事件名> <JSON>`；`RuntimeDir()` 仅 Windows amd64；`Available()` 检查可执行文件旁的运行时是否齐全，包括 Node、控制器脚本和原生 NIM 模块；`Close()` 最多等 4 秒后杀进程 |
 | `internal/connect/hide_windows.go` / `hide_other.go` | Windows 隐藏窗口；其他平台空实现 |
-| `internal/connect/sidecar/controller.mjs` | Node 侧控制器：扫码登录小号、邀请解析/加入、NIM token 获取与实时连接、HTTP 轮询、心跳、指令回报、队列快照 |
+| `internal/connect/sidecar/controller.mjs` | Node 侧控制器：扫码登录小号、邀请解析/加入、NIM token 获取与实时连接、HTTP 轮询、心跳、指令回报、队列快照、同一房间自动恢复和当前播放状态发布 |
 | `internal/connect/sidecar/nim-runtime/` | NIM 实时传输代码（`realtimeTransport.js`、`nimTicketBootstrap.js`、`types.js`、MIT `LICENSE`） |
 | `internal/connect/sidecar/package.json` + `package-lock.json` | 依赖 `node-nim@10.10.13` |
-| `internal/app/connect.go` | app 侧状态机：连接生命周期、事件处理、绑定凭据、队列加载、模式切换、失败回滚、同步与本地变更上报 |
+| `internal/app/connect.go` | app 侧状态机：连接生命周期、事件处理、绑定凭据、队列加载、模式切换、失败回滚、同步与本地变更上报、手机失去自动切歌能力时的本机主控和恢复 |
 | `internal/app/ui_connect.go` | 跨设备播放弹窗（二维码、邀请链接、模式按钮、手机控制、结束/解绑） |
-| `internal/app/app.go` / `internal/player/together.go` | 自然播完时等待手机推进、播放回调触发 `connectNoteLocal()`、保留续播定位、退出时关闭控制器 |
+| `internal/app/app.go` / `internal/player/player.go` / `internal/player/together.go` | 自然播完时调用 `connectHoldAfterSong()`，恢复自然切歌通过 `ContinueAfterHold()`；播放回调触发 `connectNoteLocal()`、保留续播定位、退出时关闭控制器 |
 | `scripts/connect-runtime.sh` / `scripts/connect-trial.sh` | 准备 MyGo 的 Windows x64 运行时资源，构建并校验便携试用 ZIP |
 | `internal/app/ui_account.go` | `signedIn` 时 `connectStop()` |
 | `internal/app/ui_main.go` | 注册 `a.connectDialog()` |
@@ -163,7 +170,7 @@ Windows x64 检测到完整运行时后，底部播放栏显示「跨设备播�
 ### 3.3 当前实现要点（接手前建议先读代码确认）
 
 - **事件**（controller → app）：`QR`、`SCANNED`、`CONTROLLER_SIGNED_IN`、`NIM_CONNECTING`、`NIM_STATUS`、`NIM_TOKEN_RESPONSE`、`HTTP_OBSERVED`、`JOIN_RESULT`、`NIM_EVENT`、`CONFIRMED`、`TRANSFERRED`、`ROOM_ENDED`、`ACTION_ERROR`、`PROBE_ERROR`、`POLL_ERROR` 等；Go 侧只处理其中一部分（调试用事件不处理）
-- **指令**（app → controller）：`login`（mainId + session）、`join`（link）、`connect`、`transfer`（queue/random/mode/song/progress/playing）、`leave`、`snapshot`、`play`、`pause`、`seek`、`goto`、`stop`
+- **指令**（app → controller）：`login`（mainId + session）、`join`（link）、`connect`、`transfer`（queue/random/mode/song/progress/playing，本机主控时还附带 `observedAt` 和 `duration`）、`leave`、`cancel-recovery`、`snapshot`、`play`、`pause`、`seek`、`goto`、`stop`
 - **请求和事件**：状态机用请求 ID 对应确认，忽略旧确认；重连后根据房间快照校对状态，丢弃较旧的播放指令。
 - **凭据**：小号 cookies 通过 `systemSecrets` 存在键 `cloudy/connect/controller/<主账号 ID>` 下；controller 启动后先尝试用保存的 session 登录，失败再走扫码
 - **扫码**：controller 发出 `QR` 的 URL，Cloudy 用 `rsc.io/qr` 自己渲染，不再需要之前测试用的 `qr.exe`
@@ -171,16 +178,23 @@ Windows x64 检测到完整运行时后，底部播放栏显示「跨设备播�
 - **切到手机**：使用 `a.pl.Session()`，要求队列包含 1–500 首可分享且 ID 不重复的网易云曲目。Cloudy 在对应的 `TRANSFERRED` 确认前保持播放，超时或失败时保持在本机。
 - **同步模式**：
   - 跟随手机指令（`phone-main`）时，歌曲和队列一致就沿用本机队列，按定位指令、恢复播放或超过 1400 ms 的漂移调整进度。歌曲或队列变更时重新加载队列并调用 `Share`
-  - 本地自然播完：暂停本机，不自己切歌（避免和手机重复切歌）
+  - 正常手机主控时，本地自然播完会暂停等待手机推进。test.4 增加 `connectHoldAfterSong()`、`connectEndTimeout()` 和 `ContinueAfterHold()`，避免手机退出后台后永久停在歌曲末尾。继续播放复用播放器的自然结束逻辑，保留顺序、列表循环、单曲循环和随机播放语义及听歌记录去重。
   - 本地手动切歌/换队列：把新队列 transfer 给手机（pending `sync-transfer`）
   - 本地播放/暂停改变：通知手机 play/pause
   - 本地播放中 seek 偏差 > 2000ms：发 seek 给手机
+  - test.5 以 `syncLead` / `syncDirty` / `syncRetryAt` 保存本机接管及待发布状态。接管发生时约 4 秒等待结束，或已知手机断连时立即发生。`mode` 仍为 `sync`，本机自然结束时直接按原队列推进；`connectPublishLocal()` 使用现有 `transfer` 指令发布最新歌曲、队列、播放状态和进度，待处理请求为 `sync-publish`。
+  - 控制端仍处于原房间且 NIM 可用时，即使 `MainPresent=false` 也会尝试发布。发布失败后保留待更新状态，约 5 秒后随下一次轮询重试。手机重新出现或房间恢复时重新发布最新本机状态，同时保留新发生的本机变更。
+  - `connectLeadObserve()` 使用 `serverSeq`、曲目与约 2500 ms 位置容差识别手机追上本机的状态。手机从本机当前曲目发出 `GOTO/NEXT`（`former` 与本机当前曲目一致且目标在房间队列中）也可恢复正常双向跟随。手机返回先前的旧曲目或明显落后的进度时，继续发布本机当前状态，避免回退。
+  - 侧车 `sendReport()` 确认后更新本地命令快照，`TRANSFERRED` 附带确认后的完整播放状态。`NIM_EVENT` 和 HTTP 快照带上 `former` 字段；发布进度时使用本机 `observedAt` 和曲目时长校准发送延迟。
+  - 原房间暂时不可见时，侧车 `ROOM_ENDED` 带 `recovering:true`，记录原房间 ID 并轮询该小号的状态。只有原房间再次可见且包含主账号时才自动重新进入实时通道；用户主动结束连接会清理恢复意图。服务端彻底结束房间时需要用户重新邀请，新的邀请在仍保留 sync 意图时也会发布本机状态。
 - **模式 phone 下本机开始播放**：`connectNoteLocal` 发起手机暂停；收到对应确认后才将模式切回本机。
 - **退出/切换账号**：`connectStop()` 复位状态并向 controller 发 `stop`（`end:false`，不结束手机侧的一起听房间）；`connectForget()` 删除保存的小号凭据并断开
-- **定时**：controller 每 2.5 秒轮询房间状态；NIM 未连接时每 15 秒尝试重连；心跳间隔按服务端返回值 3–15 秒
+- **定时**：controller 每 2.5 秒轮询房间状态及原房间恢复；NIM 未连接时每 15 秒尝试重连；心跳间隔按服务端返回值 3–15 秒；Go 侧手机主控自然切歌等待约 4 秒，本机主控发布失败重试间隔至少 5 秒
 - **安全**：controller 对小号 cookies/token 做错误信息脱敏（`safeError`），限制 fetch 目标到允许的网易云域名/路径；Go 侧丢弃 node stderr；邀请链接严格校验；小号不得与主账号相同
 
 ### 3.4 已做的验证
+
+#### 云端初次集成验证（test.3 之前及 test.3 源码阶段）
 
 | 检查 | 云端结果 |
 | --- | --- |
@@ -189,27 +203,60 @@ Windows x64 检测到完整运行时后，底部播放栏显示「跨设备播�
 | `node --test internal/connect/sidecar/controller.test.mjs` | 通过；另以真正的内置插件验证了侧车离线启动、IPC 和退出 |
 | `go test ./...` | Linux 云端有 6 项 app 测试失败。使用可写的隔离 XDG 目录复跑后，这 6 项均在基线 `aff752b` 上单独复现 |
 | MyGo 平台资源 | 用测试资源验证了 Windows x64 产物及 `.mygo-files` 收录 `connect-runtime`，Linux 产物跳过相同目录 |
-| `1.5.6-test.3` Windows x64 主程序 | 从干净的 `4c81057` 成功交叉编译，`go version -m` 确认 `windows/amd64`、对应提交和 `vcs.modified=false`。完整运行时和 ZIP 待构建 |
+| `1.5.6-test.3` Windows x64 主程序 | 从干净的 `4c81057` 成功交叉编译，`go version -m` 确认 `windows/amd64`、对应提交和 `vcs.modified=false`。当时完整运行时及 ZIP 尚未构建，后续已在本地 Windows 完成 |
 
 全量测试的 6 项基线失败为 `TestUploadQueue`、`TestUploadQueueRemove`、`TestLegacyKeyedFiles`、`TestPaintLineSung`、`TestLinuxNowPlayingCaptionControls` 和 `TestTrackVisibleEntranceGroupsAndOff`。
+
+#### 2026-12-30 本地 Windows x64 试用包
+
+官方 SDK 目录及 Windows x64 CDN 下载地址实测可访问。本机使用 Go 1.27.3、Node 24.12.0 和 `node-nim@10.10.13`，成功构建以下三个便携 ZIP。每个包均包含完整 `connect-runtime`、试用说明和构建信息，解压后核对全部 1129 个文件的 SHA-256。ZIP 本地保存，未上传 GitHub。
+
+| 版本 / 源码提交 | 变化 | 本地验证结果 |
+| --- | --- | --- |
+| test.3 / `d33a8ba` | 完成正式 Windows x64 运行时打包 | Go 跨设备、播放器及最近播放专项测试通过；`TestConnectDevicePanelInput -count=5`、Node 侧车测试和 `go vet ./internal/...` 通过。正常试用包隔离启动及退出码 0，独立 Inspector 构建实际点击打开跨设备面板；随包 Node 与原生 NIM 模块加载成功，IPC 返回对应请求错误事件及 `STOPPED` |
+| test.4 / `5c71465` | 手机不推进时自动切回本机连续播放 | `go test ./internal/app -run '^TestConnect' -count=3`、播放器专项（包含顺序模式最后一首与远端等待）、`go vet ./internal/...` 通过。复用 test.3 官方运行时，解压后的主程序启动退出和 NIM 原生模块加载通过 |
+| test.5 / `2f3744d` | 保留同步模式、本机主控、同一房间恢复与旧状态防回退 | `go test ./internal/app -run '^TestConnect' -count=5`、`go test ./internal/connect ./internal/player -run 'TestConnect\|TestShare\|Test.*End'`、Node 侧车恢复测试和 `go vet ./internal/...` 通过。使用官方 SDK 重新打包，解压后的主程序启动退出、NIM 原生模块（51 个导出）与 JS 包加载、侧车 IPC 通过；控制器文件与源码 hash 一致 |
+
+| 本地试用 ZIP 文件名 | 大小（字节） | SHA-256 |
+| --- | ---: | --- |
+| `Cloudy-1.5.6-test.3-windows-x64.zip` | 84358559 | `980FF42576A4A27670515C86CE9C6651CB8C8EB38C66AE83618A023487ACF453` |
+| `Cloudy-1.5.6-test.4-windows-x64.zip` | 84360560 | `1E6C2B62287539DD2F22095DD0FD97A767036B6268F52DA44CA0034270489341` |
+| `Cloudy-1.5.6-test.5-windows-x64.zip` | 84366291 | `8317ECA09ACAC35F2A5FBDDB77A9AAC30456E0E5C69CA23B004F151DF3D1408B` |
+
+test.5 的新增回归覆盖：手机未推进时继续播放并上传下一首；本机主控连续推进后续曲目；手机正常下一首或明确暂停时尊重手机指令；房间暂时消失时保持 sync，恢复时推送本机最新歌曲及进度；手机不在场时控制端仍可尝试发布；发布失败后的重试；旧曲目回传被拒绝；手机追上当前进度或从当前曲目主动下一首后恢复正常跟随。Node 模拟侧车验证同一房间失去后自动恢复、最终指令确认和显式结束后的状态清理。
+
+以上 Windows 启动检查均使用未登录、静音的隔离配置，真实账号、实际声音和手机状态的结果由用户实机确认。test.5 的 Windows 全量 `go test ./...` 尚未重新运行，GitHub Actions 全量 CI 也尚未单独触发。
+
+#### 用户的实际手机联调反馈
+
+- test.3 同步模式：手机网易云保持运行时，两端会正常播放列表下一首；强制退出手机网易云后台后，Cloudy 停在当前歌曲末尾。只读诊断当时显示队列 28 首、当前第 19 首、列表循环、播放位置约 212.740 / 212.741 秒、无加载错误。根因是 test.3 对手机自动切歌的无限等待。
+- test.4 针对该问题增加等待上限及本机续播。用户随后明确提出希望保持同步模式，手机重开后自动恢复，无需手动切换模式，因此实现 test.5。
+- test.4 的实际手机强退后的续播结果暂未单独确认；test.5 的真实手机强退、跨多首继续播放及重新打开后自动同步尚待验收。服务端回显及模拟测试不能替代实际手机执行效果的确认。
 
 ---
 
 ## 4. 接手清单（按优先级）
 
-### P0 / P3 · 原生 SDK 与试用包
+### P0 · test.5 强退及自动恢复的手机验收
 
-1. 在可以访问 `node-nim@10.10.13` 官方下载服务的构建环境中，取得 Windows x64 原生 SDK。上次云端访问 `admin.netease.im` 返回 403，放行申请发出后尚未确认生效。
-2. 运行第 5 节的试用包脚本，生成 `Cloudy-1.5.6-test.3-windows-x64.zip`。脚本会校验原生模块架构、内置插件一致性、MyGo 文件清单和 ZIP。
-3. 在 Windows x64 完整解压，确认侧车和原生模块可以加载，播放栏出现「跨设备播放」。验证包内有 [试用说明](scripts/connect-trial/试用说明.txt) 和构建信息。
+1. 完整解压 `Cloudy-1.5.6-test.5-windows-x64.zip`，先完全退出先前的 Cloudy。登录主账号，在跨设备面板确认独立小号及手机主账号的「一起听」房间已连接，选择「同步」模式。
+2. 手机保持运行，播放至少两首，验证自然结束仍由手机推进，两端曲目、播放顺序及进度一致。
+3. 在手机强制退出网易云后台后，让电脑至少连续播完两首。确认同步模式持续选中、没有停在上一首末尾、第一首结束约 4 秒内接管（已知断开时立即接管），后续按队列连续播放，且不会重复跳歌或重置播放列表。
+4. 在 Cloudy 已播放下一首一段时间时重新打开手机网易云，保留原房间，核对手机是否自动追上 Cloudy 的当前曲目、队列和进度。确认无需切换模式，Cloudy 也没有被手机旧曲目回退。
+5. 恢复后分别测试手机和电脑播放/暂停、下一首、上一首及播放中 seek，确保手机重新获得正常双向控制，并继续自然切歌。记录恢复所需时间、进度偏差及设备面板状态。
+6. 分别测试短暂断网、手机长期离线、NIM 断开重连及服务端房间确实结束的情形。原房间恢复时应重发本机最新播放状态；服务端确实结束房间时提示新的邀请，Cloudy 本机继续播放。用户主动结束连接后不得自动恢复该房间。
 
-### P1 / P2 · Windows 和手机联调
+### P1 · 双向续播与队列边界验收
 
-1. 在 Cloudy 登录网易云主账号并扫码绑定独立小号。在手机主账号发起「一起听」，把邀请粘贴到 Cloudy 并确认连接成功。
-2. 往返测试本机和手机续播，核对曲目、队列和进度，确认目标端准备好后源端才暂停。检查同步模式的播放、暂停、切歌和播放中定位，确认自然播完由手机推进。
-3. 检查断线重连、启动后重进、失败时源端播放和提示、结束连接及解绑。用户已将手机暂停状态下的精确定位留到以后。
+- 往返切换本机和手机续播，确认目标端准备好后源端才暂停，核对曲目、顺序和进度，观察两端是否出现中断或同时错误播放。
+- 测试列表循环、顺序末尾、随机播放、单曲循环、手动换队列及连续相似漫游。检查手机掉线接管过程中仍尊重当前播放模式。
+- 检查队列不可同步、歌曲不可用、超时等失败时的本机连续播放及状态提示；检查退出重开、取消连接及解绑。手机暂停状态下的精确定位暂不列入第一版验收。
 
-第 1.3 节是前期协议实测。上述 Windows 运行时和集成后的手机操作目前仍待实机验收。
+### P2 · 稳定性与发布前检查
+
+- 基于实机结果修复问题，补充对应的 Go / Node 回归测试；保留 `test.3` 对自动切歌问题的复现记录。
+- 运行 Windows 全量 CI 和 Go 测试，结合已知 Linux 云端基线失败区分回归问题。对照上游 `main` 整理各独立功能的差异及合并计划，用户确认后再创建 PR。
+- 已完成原生 SDK 获取和 test.3 / test.4 / test.5 打包及 Windows 启动验证。后续修改侧车时同步重新运行资源和 ZIP 校验，确保发布包内控制器与对应源码一致。
 
 ### P4 · 后续（来自原规划，不是第一版必须）
 
@@ -226,7 +273,7 @@ Windows x64 检测到完整运行时后，底部播放栏显示「跨设备播�
 
 ```bash
 # 完整便携试用包，包含运行时、试用说明和构建信息
-bash scripts/connect-trial.sh ../trial-build-test.3
+bash scripts/connect-trial.sh ../trial-build-test.5
 
 # 只准备 MyGo 资源，适用于已有的安装包或更新归档构建流程
 bash scripts/connect-runtime.sh
@@ -234,10 +281,13 @@ bash scripts/connect-runtime.sh
 
 运行时先放入 `resources/windows-amd64/connect-runtime`，MyGo 将它复制到 `Cloudy.exe` 同目录。目录包含 `node.exe`、`controller.mjs`、`package.json`、`nim-runtime/`、`node_modules/` 和 `index.js`。发布工作流见 [RELEASING.md](RELEASING.md#windows-x64-cross-device-playback)。若需要并行执行 Windows 构建和 Go 测试，用独立工作树隔离 MyGo 生成的临时 `.syso` 文件。
 
+2026-12-30 本地 Windows 试用包实际使用 Git Bash 运行 `scripts/connect-runtime.sh`，随后执行 `go tool mygo build -platform windows/amd64 -skip-installer -version 1.5.6-test.5 -o ../build`，并用 PowerShell/.NET ZIP 工具完成便携归档、完整解压及逐文件 SHA-256 校验。test.4 沿用了已验证的 test.3 原生运行时；test.5 重新准备了官方 SDK 和当前侧车。确保构建时的 Git 工作树干净，并用 `go version -m Cloudy.exe` 核对提交、Windows amd64 架构及 `vcs.modified=false`。
+
 ```bash
 go vet ./internal/...
-go test ./internal/connect ./internal/player -run 'TestConnect|TestShare'
-go test ./internal/app -run 'TestConnect|TestRecentDeviceFilterUI'
+go test ./internal/connect ./internal/player -run 'TestConnect|TestShare|Test.*End'
+go test ./internal/app -run '^TestConnect' -count=5
+go test ./internal/app -run 'TestRecentDeviceFilterUI'
 go test ./internal/app -run '^TestConnectDevicePanelInput$' -count=5
 node --test internal/connect/sidecar/controller.test.mjs
 go test ./...
