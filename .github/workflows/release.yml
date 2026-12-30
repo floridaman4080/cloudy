@@ -68,6 +68,13 @@ jobs:
             sudo apt-get update $opts && sudo apt-get install -y $opts nsis && exit 0
           done
           exit 1
+      - uses: actions/setup-node@v6
+        if: matrix.name == 'Windows'
+        with:
+          node-version: '24.12.0'
+      - name: Stage Windows x64 Connect runtime
+        if: matrix.name == 'Windows'
+        run: bash scripts/connect-runtime.sh
       - name: Build and upload
         env:
           # Keeps what cloudy-dev drives the windows of the new engine through;

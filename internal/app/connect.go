@@ -1,0 +1,886 @@
+package app
+
+import (
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nya-owo/cloudy/internal/connect"
+	"github.com/nya-owo/cloudy/internal/music"
+	"github.com/nya-owo/cloudy/internal/player"
+	"github.com/nya-owo/cloudy/internal/plugin"
+	"github.com/nya-owo/cloudy/internal/together"
+	"rsc.io/qr"
+)
+
+type connectClient interface {
+	Send(any) error
+	Close()
+}
+
+type connectHandoff struct {
+	song                   string
+	choice                 int
+	previous               player.Session
+	hadSession, wasPlaying bool
+}
+
+type connectEndWait struct {
+	song     music.Ref
+	choice   int
+	position time.Duration
+	sequence int64
+}
+
+// Allow the phone a full polling interval to announce its next song.
+const connectEndGrace = 4 * time.Second
+
+type connectState struct {
+	open                                    bool
+	client                                  connectClient
+	gen, request, loadGen                   int
+	main, name, link, status, mode, pending string
+	code                                    *qr.Code
+	snap                                    connect.Snapshot
+	applying, holdingEnd                    bool
+	syncLead, syncDirty                     bool
+	syncRetryAt                             time.Time
+	lastApplied                             int64
+	local                                   togetherTold
+	loadSong                                string
+	loadQueue                               []string
+	syncTarget                              string
+	syncChoice                              int
+	handoff                                 *connectHandoff
+	endWait                                 *connectEndWait
+	choice                                  int
+	transferFrom                            togetherTold
+}
+
+var connectSecrets plugin.Secrets = pluginSecrets{systemSecrets{}}
+var connectAvailable = connect.Available
+
+func (a *app) connectKey() string { return "cloudy/connect/controller/" + a.connect.main }
+
+func (a *app) connectStart() {
+	r := &a.connect
+	switch {
+	case r.client != nil:
+		return
+	case !connectAvailable():
+		r.status = "此版本缺少 Windows x64 跨设备运行组件"
+	case a.profile == nil || accountSource() != music.NetEase:
+		r.status = "请先登录网易云主账号"
+	case a.inTogether():
+		r.status = "请先退出普通一起听"
+	default:
+		r.main = a.profile.ID
+		r.gen++
+		gen := r.gen
+		c, err := connect.Start(func(e connect.Event) {
+			a.post(func() {
+				if a.connect.gen == gen {
+					a.connectEvent(e)
+				}
+			})
+		})
+		if err != nil {
+			r.status = "无法启动跨设备控制进程"
+			return
+		}
+		r.client = c
+		r.status = "正在连接小号…"
+		var session []byte
+		if !isolatedProfile {
+			session, _ = connectSecrets.Get(a.connectKey())
+		}
+		a.connectSend("login", map[string]any{"action": "login", "mainId": r.main, "session": string(session)})
+	}
+}
+
+func (a *app) connectStop() {
+	r := &a.connect
+	c := r.client
+	a.connectRollback()
+	*r = connectState{gen: r.gen + 1, open: r.open}
+	if c != nil {
+		go c.Close()
+	}
+}
+
+func (a *app) connectForget() {
+	if a.connect.main != "" && !isolatedProfile {
+		if err := connectSecrets.Delete(a.connectKey()); err != nil && !errors.Is(err, plugin.ErrSecretNotFound) {
+			a.connect.status = "无法删除本机保存的小号凭据"
+			return
+		}
+	}
+	a.connectStop()
+	a.connect.status = "已解除小号绑定"
+}
+
+func (a *app) connectSend(purpose string, v map[string]any) bool {
+	r := &a.connect
+	r.request++
+	r.pending = purpose
+	v["id"] = r.request
+	if r.client == nil {
+		a.connectFail("控制进程未连接")
+		return false
+	}
+	if err := r.client.Send(v); err != nil {
+		a.connectFail(err.Error())
+		return false
+	}
+	return true
+}
+
+func (a *app) connectRollback() {
+	r := &a.connect
+	h := r.handoff
+	r.handoff = nil
+	if h == nil || a.pl.Choice() != h.choice {
+		return
+	}
+	r.applying = true
+	if h.hadSession {
+		if a.pl.Restore(h.previous) && h.wasPlaying {
+			a.pl.SetPlaying(true)
+		}
+	} else {
+		a.pl.Clear()
+	}
+	r.applying = false
+}
+
+func (a *app) connectFail(message string) {
+	r := &a.connect
+	a.connectRollback()
+	r.pending = ""
+	r.loadGen++
+	r.loadSong, r.loadQueue = "", nil
+	r.syncTarget = ""
+	r.status = message
+	a.connectRememberLocal()
+}
+
+func (a *app) connectEvent(e connect.Event) {
+	r := &a.connect
+	switch e.Kind {
+	case "QR":
+		var v struct{ URL string }
+		if json.Unmarshal(e.Data, &v) == nil && r.pending == "login" && v.URL != "" {
+			r.code, _ = qr.Encode(v.URL, qr.Q)
+			r.status = "使用独立网易云小号扫码登录"
+		}
+	case "SCANNED":
+		if r.pending == "login" {
+			r.status = "请在小号上确认登录"
+		}
+	case "CONTROLLER_SIGNED_IN":
+		var v struct{ Name, Session string }
+		if json.Unmarshal(e.Data, &v) != nil || r.pending != "login" {
+			return
+		}
+		r.code = nil
+		r.name, r.pending = v.Name, ""
+		if r.name == "" {
+			r.name = "控制账号"
+		}
+		r.status = "小号已绑定"
+		if v.Session != "" && !isolatedProfile {
+			if err := connectSecrets.Set(a.connectKey(), []byte(v.Session)); err != nil {
+				r.status = "小号已登录，下次需重新扫码"
+			}
+		}
+	case "NIM_CONNECTING":
+		if r.pending == "" || r.pending == "join" {
+			r.status = "正在连接实时消息…"
+		}
+	case "NIM_STATUS":
+		var v struct{ Connected bool }
+		if json.Unmarshal(e.Data, &v) == nil && !v.Connected {
+			a.connectInterrupted()
+		}
+	case "HTTP_OBSERVED", "JOIN_RESULT":
+		var v connect.Snapshot
+		if json.Unmarshal(e.Data, &v) != nil || !v.RoomPresent {
+			return
+		}
+		wasConnected := r.snap.Connected()
+		wasMainPresent := r.snap.MainPresent
+		if old := r.snap.Command; old != nil && (v.Command == nil || v.Command.ServerSeq <= old.ServerSeq) {
+			v.Command = old
+		}
+		r.snap = v
+		if !v.Connected() {
+			if e.Kind == "JOIN_RESULT" && r.pending == "join" && v.MainPresent && v.ControllerPresent {
+				r.pending, r.status = "", "正在连接实时消息…"
+			}
+			if wasConnected {
+				a.connectConnectionLost()
+			}
+			if r.mode == "sync" && r.syncLead {
+				a.connectPublishLocal()
+			}
+			return
+		}
+		if r.pending == "join" || (!wasConnected && r.pending == "") {
+			r.pending = ""
+			r.status = "手机已连接"
+		}
+		if r.mode == "sync" && r.syncLead {
+			if !wasConnected || !wasMainPresent {
+				r.syncDirty = true
+				r.syncRetryAt = time.Time{}
+			}
+			a.connectLeadObserve(v.Command)
+		} else if r.mode == "sync" && r.pending == "" && v.Command != nil && (!wasConnected || v.Command.Actor == "phone-main") {
+			a.connectFollow(*v.Command, !wasConnected)
+		} else if !wasConnected && r.mode == "phone" {
+			a.connectNoteLocal()
+		}
+	case "NIM_EVENT":
+		var v struct {
+			Song, Former, Playing, Type, Actor         string
+			Progress, ClientSeq, ServerSeq, ReceivedAt int64
+		}
+		if json.Unmarshal(e.Data, &v) != nil || v.Song == "" || !r.snap.RoomPresent || v.Actor == "unknown" {
+			return
+		}
+		p := connect.Playback{Song: v.Song, Former: v.Former, Playing: v.Playing == "PLAY", Type: v.Type, Actor: v.Actor, Progress: v.Progress, ClientSeq: v.ClientSeq, ServerSeq: v.ServerSeq, ObservedAt: v.ReceivedAt}
+		if old := r.snap.Command; old != nil && p.ServerSeq <= old.ServerSeq {
+			return
+		}
+		r.snap.Command = &p
+		if r.mode == "sync" && r.pending == "" && r.snap.Connected() && p.Actor == "phone-main" {
+			if r.syncLead {
+				a.connectLeadObserve(&p)
+			} else {
+				a.connectFollow(p, false)
+			}
+		}
+	case "CONFIRMED":
+		var v struct {
+			ID int
+			connect.Playback
+		}
+		if json.Unmarshal(e.Data, &v) != nil || v.ID != r.request {
+			return
+		}
+		if r.pending == "local-pause" && r.handoff != nil && v.Type == "PAUSE" && v.Song == r.handoff.song {
+			if a.pl.Choice() != r.handoff.choice {
+				a.connectFail("本机曲目已变化，请重试切换")
+				return
+			}
+			r.handoff = nil
+			r.pending, r.mode, r.status = "", "local", "已切换到本机"
+			a.connectResetLead()
+			r.applying = true
+			a.pl.SetPlayingAt(time.Duration(max(0, v.Progress))*time.Millisecond, true)
+			r.applying = false
+			a.connectRememberLocal()
+		} else if r.pending == "command" || r.pending == "takeover" {
+			if r.pending == "takeover" {
+				r.mode = "local"
+				a.connectResetLead()
+			}
+			r.pending, r.status = "", "实时指令已确认"
+			if r.mode == "sync" && r.syncLead && v.Song != "" {
+				a.connectResetLead()
+				if r.snap.Command == nil || v.ServerSeq >= r.snap.Command.ServerSeq {
+					r.snap.Command = &v.Playback
+					a.connectFollow(v.Playback, true)
+				}
+			}
+			a.connectNoteLocal()
+		}
+	case "TRANSFERRED":
+		var v struct {
+			ID int
+			connect.Playback
+		}
+		if json.Unmarshal(e.Data, &v) != nil || v.ID != r.request {
+			return
+		}
+		switch r.pending {
+		case "phone":
+			local := a.togetherLocal()
+			if a.pl.Choice() != r.choice || localKey(local) != r.transferFrom.list ||
+				local.Playing != r.transferFrom.playing {
+				a.connectFail("本机曲目已变化，请重新选择播放设备")
+				return
+			}
+			r.pending, r.mode, r.status = "", "phone", "手机播放指令已确认"
+			a.connectResetLead()
+			r.applying = true
+			a.pl.SetPlaying(false)
+			r.applying = false
+		case "sync-transfer":
+			r.pending, r.status = "", "同步指令已确认"
+			a.connectNoteLocal()
+		case "sync-publish":
+			r.pending, r.status = "", "同步播放 · 本机主控"
+			if v.Song != "" && (r.snap.Command == nil || v.ServerSeq >= r.snap.Command.ServerSeq) {
+				r.snap.Command = &v.Playback
+			}
+			r.lastApplied = max(r.lastApplied, v.ServerSeq)
+			a.connectNoteLocal()
+			a.connectLeadObserve(r.snap.Command)
+		}
+	case "ROOM_ENDED":
+		var v struct{ Recovering bool }
+		_ = json.Unmarshal(e.Data, &v)
+		r.snap, r.lastApplied = connect.Snapshot{}, 0
+		if v.Recovering && r.mode == "sync" {
+			a.connectFail("手机房间暂不可用，本机继续播放并等待恢复")
+			a.connectTakeLead()
+		} else {
+			a.connectFail("手机房间已结束，请重新连接")
+			r.mode = ""
+			a.connectResetLead()
+			if v.Recovering && r.client != nil {
+				_ = r.client.Send(map[string]any{"action": "cancel-recovery"})
+			}
+		}
+	case "ACTION_ERROR", "PROBE_ERROR":
+		var v struct {
+			ID      int
+			Message string
+		}
+		if json.Unmarshal(e.Data, &v) == nil && (e.Kind == "PROBE_ERROR" || (v.ID == r.request && r.pending != "")) {
+			publishing := r.pending == "sync-publish"
+			a.connectFail(v.Message)
+			r.code = nil
+			if publishing && r.syncLead {
+				r.syncDirty = true
+				r.syncRetryAt = time.Now().Add(5 * time.Second)
+				r.status = "本机继续播放，等待手机同步"
+			}
+		}
+	case "POLL_ERROR":
+		a.connectInterrupted()
+	case "EXIT":
+		a.connectFail("控制进程已退出，可重新连接")
+		r.client, r.snap, r.mode, r.lastApplied, r.code = nil, connect.Snapshot{}, "", 0, nil
+		r.name = ""
+		a.connectResetLead()
+	}
+}
+
+func (a *app) connectInterrupted() {
+	a.connect.snap.NIMConnected = false
+	a.connectConnectionLost()
+}
+
+func (a *app) connectConnectionLost() {
+	r := &a.connect
+	if r.pending == "local-load" {
+		a.connectFail("实时连接中断，切换已取消")
+		return
+	}
+	if r.pending == "" || r.pending == "join" {
+		r.status = "连接暂时中断，正在重试"
+	}
+	if r.syncLead {
+		r.syncDirty = true
+	}
+}
+
+func (a *app) connectJoin() {
+	r := &a.connect
+	link := strings.TrimSpace(r.link)
+	if r.client == nil || r.name == "" || r.pending != "" || r.snap.RoomPresent || link == "" || a.inTogether() {
+		return
+	}
+	r.status = "正在加入手机房间…"
+	a.connectSend("join", map[string]any{"action": "join", "link": link})
+}
+
+func (a *app) connectLeave() {
+	if (a.connect.snap.RoomPresent || a.connect.mode == "sync") && a.connect.pending == "" {
+		a.connect.status = "正在结束设备连接…"
+		a.connectSend("leave", map[string]any{"action": "leave"})
+	}
+}
+
+func connectProgress(p connect.Playback) int64 {
+	progress := max(0, p.Progress)
+	if !p.Playing || p.ObservedAt <= 0 {
+		return progress
+	}
+	return progress + max(int64(0), time.Now().UnixMilli()-p.ObservedAt)
+}
+
+func (a *app) connectFollow(p connect.Playback, fresh bool) {
+	r := &a.connect
+	if !slices.Contains(r.snap.Queue, p.Song) {
+		return
+	}
+	room := together.Local{Queue: r.snap.Queue, Mode: r.snap.Mode}
+	if room.Mode == "" {
+		room.Mode = music.RoomOrderLoop
+	}
+	if room.Mode == music.RoomRandom {
+		room.Shuffled = r.snap.Random
+	}
+	matches := localKey(a.togetherLocal()) == localKey(room)
+	if cur := a.pl.Current(); cur != nil && cur.Ref() == (music.Ref{Source: music.NetEase, ID: p.Song}) && matches {
+		pos := connectProgress(p)
+		drift := abs64(a.pl.Position().Milliseconds()-pos) > 1400
+		if !fresh && p.ServerSeq <= r.lastApplied {
+			// A repeated heartbeat can correct drift, but cannot replay an
+			// old command after the local player reached the song's end.
+			if p.Playing && a.pl.Playing() && !a.pl.Loading() && drift {
+				r.applying = true
+				a.pl.Seek(time.Duration(pos) * time.Millisecond)
+				r.applying = false
+				a.connectRememberLocal()
+			}
+			return
+		}
+		r.loadGen++
+		r.loadSong, r.loadQueue = "", nil
+		r.lastApplied = p.ServerSeq
+		r.applying = true
+		if p.Type == "PROGRESS" || drift || p.Playing && !a.pl.Playing() {
+			a.pl.SetPlayingAt(time.Duration(pos)*time.Millisecond, p.Playing)
+		} else {
+			a.pl.SetPlaying(p.Playing)
+		}
+		r.applying = false
+		r.status = "同步播放"
+		a.connectRememberLocal()
+		return
+	}
+	if r.loadSong != p.Song || !slices.Equal(r.loadQueue, r.snap.Queue) {
+		a.connectLoad(p, "sync")
+	}
+}
+
+func abs64(n int64) int64 {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+
+func (a *app) connectLoad(p connect.Playback, purpose string) {
+	r := &a.connect
+	r.loadGen++
+	gen, load := r.gen, r.loadGen
+	ids := slices.Clone(r.snap.Queue)
+	if len(ids) == 0 {
+		ids = []string{p.Song}
+	}
+	r.loadSong, r.loadQueue = p.Song, ids
+	go func() {
+		tracks, err := sourceDetails(music.NetEase, ids)
+		a.post(func() {
+			if a.connect.gen == gen && a.connect.loadGen == load {
+				a.connectLoaded(p.Song, ids, tracks, purpose, err)
+			}
+		})
+	}()
+}
+
+func (a *app) connectLoaded(song string, ids []string, tracks []music.Track, purpose string, err error) {
+	r := &a.connect
+	r.loadSong, r.loadQueue = "", nil
+	if r.snap.Command == nil || r.snap.Command.Song != song || !r.snap.Connected() ||
+		(len(r.snap.Queue) != 0 && !slices.Equal(ids, r.snap.Queue)) {
+		if purpose == "local" {
+			a.connectFail("手机播放状态已变化，请重试切换")
+		}
+		return
+	}
+	if err != nil {
+		a.connectFail("无法加载手机播放队列")
+		return
+	}
+	byID := make(map[string]music.Track, len(tracks))
+	for _, t := range tracks {
+		byID[t.ID] = t
+	}
+	ordered := make([]music.Track, 0, len(ids))
+	for _, id := range ids {
+		t, ok := byID[id]
+		if !ok {
+			a.connectFail("手机队列中的歌曲在本机不可用")
+			return
+		}
+		ordered = append(ordered, t)
+	}
+	p := *r.snap.Command
+	if purpose == "local" && r.pending == "local-load" {
+		if a.pl.Choice() != r.choice {
+			a.connectFail("本机曲目已变化，请重试切换")
+			return
+		}
+		prev, hadSession := a.pl.Session()
+		r.handoff = &connectHandoff{song: song, previous: prev, hadSession: hadSession, wasPlaying: a.pl.Playing()}
+		p.Playing = false
+		a.connectApply(ordered, p)
+		r.handoff.choice = a.pl.Choice()
+		a.connectLocalReady()
+	} else if purpose == "sync" && r.mode == "sync" && r.pending == "" {
+		r.lastApplied = p.ServerSeq
+		r.syncTarget = p.Song
+		a.connectApply(ordered, p)
+		r.syncChoice = a.pl.Choice()
+		if !a.pl.Loading() {
+			r.syncTarget = ""
+		}
+		r.status = "同步播放"
+	}
+}
+
+func (a *app) connectLocalReady() {
+	r := &a.connect
+	h := r.handoff
+	if h == nil || r.pending != "local-load" || a.pl.Loading() {
+		return
+	}
+	cur := a.pl.Current()
+	if a.pl.Choice() != h.choice {
+		a.connectFail("本机曲目已变化，请重试切换")
+		return
+	}
+	if cur == nil || cur.Ref() != (music.Ref{Source: music.NetEase, ID: h.song}) || a.pl.Err() != "" {
+		a.connectFail("本机无法准备这首歌，手机保持当前播放状态")
+		return
+	}
+	if !r.snap.Connected() || r.snap.Command == nil || r.snap.Command.Song != h.song {
+		a.connectFail("手机播放状态已变化，请重试切换")
+		return
+	}
+	if !r.snap.Command.Playing {
+		r.handoff = nil
+		r.pending, r.mode, r.status = "", "local", "已接续到本机（暂停）"
+		a.connectResetLead()
+		return
+	}
+	a.connectSend("local-pause", map[string]any{"action": "pause", "song": h.song})
+}
+
+func (a *app) connectApply(tracks []music.Track, p connect.Playback) {
+	r := &a.connect
+	start := slices.IndexFunc(tracks, func(t music.Track) bool { return t.ID == p.Song })
+	if start < 0 {
+		return
+	}
+	// The protocol identifies the song, not which copy it is. Keep the
+	// current occurrence when it is still in that slot in the shared queue.
+	playOrder, at := a.pl.PlayOrder()
+	if at >= 0 && at < len(playOrder) {
+		i := playOrder[at]
+		if i >= 0 && i < len(tracks) && tracks[i].ID == p.Song {
+			start = i
+		}
+	}
+	var order []int
+	if r.snap.Mode == music.RoomRandom {
+		indices := make(map[string][]int)
+		for i, t := range tracks {
+			indices[t.ID] = append(indices[t.ID], i)
+		}
+		for _, id := range r.snap.Random {
+			if positions := indices[id]; len(positions) > 0 {
+				order = append(order, positions[0])
+				indices[id] = positions[1:]
+			}
+		}
+	}
+	pos := time.Duration(connectProgress(p)) * time.Millisecond
+	cur := a.pl.Current()
+	same := cur != nil && cur.Ref() == tracks[start].Ref()
+	r.applying = true
+	a.pl.Share(tracks, order, playerMode(r.snap.Mode), start, pos, p.Playing)
+	if same {
+		a.pl.SetPlayingAt(pos, p.Playing)
+	}
+	r.applying = false
+	a.connectRememberLocal()
+}
+
+func (a *app) connectTransfer() map[string]any {
+	s, ok := a.pl.Session()
+	if !ok || len(s.Queue) > 500 || len(s.Queue) == 0 {
+		return nil
+	}
+	q := make([]string, 0, len(s.Queue))
+	seen := make(map[string]bool, len(s.Queue))
+	for _, t := range s.Queue {
+		if !shareable(&t) || seen[t.ID] {
+			return nil
+		}
+		seen[t.ID] = true
+		q = append(q, t.ID)
+	}
+	order := make([]string, 0, len(q))
+	for _, i := range s.Order {
+		if i >= 0 && i < len(q) {
+			order = append(order, q[i])
+		}
+	}
+	return map[string]any{"action": "transfer", "queue": q, "random": order, "mode": togetherMode(a.pl.Mode()), "song": a.pl.Current().ID, "progress": s.Position, "playing": a.pl.Playing()}
+}
+
+func (a *app) connectReady() bool {
+	r := &a.connect
+	return r.snap.Connected() && r.pending == "" && r.snap.Command != nil && !a.inTogether()
+}
+
+func (a *app) connectSwitch(mode string) {
+	r := &a.connect
+	if !a.connectReady() || mode == r.mode {
+		return
+	}
+	r.endWait = nil
+	r.loadGen++
+	r.loadSong, r.loadQueue = "", nil
+	r.syncTarget = ""
+	switch mode {
+	case "local":
+		r.pending, r.status = "local-load", "正在准备本机播放…"
+		r.choice = a.pl.Choice()
+		a.connectLoad(*r.snap.Command, "local")
+	case "phone":
+		v := a.connectTransfer()
+		if v == nil {
+			a.connectFail("请使用无重复歌曲的网易云队列（1–500 首）")
+			return
+		}
+		r.status, r.choice = "正在切换到手机…", a.pl.Choice()
+		local := a.togetherLocal()
+		r.transferFrom = togetherTold{list: localKey(local), playing: local.Playing}
+		a.connectSend("phone", v)
+	case "sync":
+		a.connectResetLead()
+		r.mode, r.status = "sync", "正在同步手机播放队列…"
+		a.connectFollow(*r.snap.Command, true)
+	}
+}
+
+func (a *app) connectPhoneAction(action string) {
+	r := &a.connect
+	if !a.connectReady() {
+		return
+	}
+	v := map[string]any{"action": action}
+	if action == "next" {
+		q := r.snap.Queue
+		if r.snap.Mode == music.RoomRandom && len(r.snap.Random) > 0 {
+			q = r.snap.Random
+		}
+		i := slices.Index(q, r.snap.Command.Song)
+		if i < 0 {
+			return
+		}
+		v["action"], v["song"] = "goto", q[(i+1)%len(q)]
+	}
+	a.connectSend("command", v)
+}
+
+func (a *app) connectRememberLocal() {
+	l := a.togetherLocal()
+	a.connect.local = togetherTold{song: l.Song, playing: l.Playing, pos: l.Position, at: time.Now(), list: localKey(l)}
+}
+
+func (a *app) connectResetLead() {
+	r := &a.connect
+	r.syncLead, r.syncDirty = false, false
+	r.syncRetryAt = time.Time{}
+}
+
+func (a *app) connectTakeLead() {
+	r := &a.connect
+	if !r.syncLead {
+		r.loadGen++
+		r.loadSong, r.loadQueue, r.syncTarget = "", nil, ""
+	}
+	r.syncLead, r.syncDirty = true, true
+	r.status = "同步播放 · 本机主控，等待手机同步"
+}
+
+// Publishing needs the controller and its room, even when the phone is not
+// currently present. The latest local state survives a failed publication.
+func (a *app) connectPublishLocal() {
+	r := &a.connect
+	if r.mode != "sync" || !r.syncLead || !r.syncDirty || r.pending != "" ||
+		!r.snap.RoomPresent || !r.snap.ControllerPresent || !r.snap.NIMConnected ||
+		a.inTogether() || a.pl.Loading() || time.Now().Before(r.syncRetryAt) {
+		return
+	}
+	v := a.connectTransfer()
+	if v == nil {
+		r.status = "本机队列暂时无法同步，继续本机播放"
+		r.syncRetryAt = time.Now().Add(5 * time.Second)
+		return
+	}
+	v["observedAt"] = time.Now().UnixMilli()
+	v["duration"] = a.pl.Duration().Milliseconds()
+	r.syncDirty = false
+	a.connectRememberLocal()
+	if !a.connectSend("sync-publish", v) {
+		r.syncDirty = true
+		r.syncRetryAt = time.Now().Add(5 * time.Second)
+	}
+}
+
+// Do not rewind to an old phone track when its app reopens. Once the phone
+// reports the current local song and position, normal two-way following resumes.
+func (a *app) connectLeadObserve(p *connect.Playback) {
+	r := &a.connect
+	if !r.syncLead || r.pending != "" {
+		return
+	}
+	if r.syncDirty {
+		a.connectPublishLocal()
+		return
+	}
+	if p == nil || p.Actor != "phone-main" || p.ServerSeq <= r.lastApplied || a.pl.Loading() {
+		return
+	}
+	l := a.togetherLocal()
+	matched := l.Song == p.Song && abs64(l.Position.Milliseconds()-connectProgress(*p)) <= 2500
+	advancedFromCurrent := (p.Type == music.RoomGoto || p.Type == music.RoomNext) && p.Former == l.Song && slices.Contains(r.snap.Queue, p.Song)
+	if l.Song != "" && (matched || advancedFromCurrent) {
+		a.connectResetLead()
+		a.connectFollow(*p, true)
+		return
+	}
+	r.syncDirty = true
+	a.connectPublishLocal()
+}
+
+func connectLocalChanged(l together.Local, old togetherTold) bool {
+	return l.Song != old.song || localKey(l) != old.list || l.Playing != old.playing ||
+		abs64((l.Position-old.posAt(time.Now())).Milliseconds()) > 2000
+}
+
+// A synchronised player normally waits for the phone to advance. When the
+// phone app is closed it can leave the room connected without doing so.
+func (a *app) connectHoldAfterSong() bool {
+	r := &a.connect
+	if r.mode != "sync" || r.syncLead {
+		return false
+	}
+	if !r.snap.Connected() || r.snap.Command == nil || a.pl.Current() == nil {
+		a.connectTakeLead()
+		return false
+	}
+	wait := &connectEndWait{
+		song: a.pl.Current().Ref(), choice: a.pl.Choice(),
+		position: a.pl.Position(), sequence: r.snap.Command.ServerSeq,
+	}
+	r.holdingEnd, r.endWait = true, wait
+	time.AfterFunc(connectEndGrace, func() { a.post(func() { a.connectEndTimeout(wait) }) })
+	return true
+}
+
+func (a *app) connectEndTimeout(wait *connectEndWait) {
+	r := &a.connect
+	if r.endWait != wait {
+		return
+	}
+	r.endWait = nil
+	cur := a.pl.Current()
+	if cur == nil || cur.Ref() != wait.song || a.pl.Choice() != wait.choice ||
+		a.pl.Playing() || a.pl.Loading() || abs64((a.pl.Position()-wait.position).Milliseconds()) > 250 {
+		return
+	}
+	if r.mode != "sync" && r.mode != "" {
+		return
+	}
+	if p := r.snap.Command; r.snap.Connected() && p != nil &&
+		(p.Song != wait.song.ID || (p.ServerSeq > wait.sequence && !p.Playing)) {
+		// The phone advanced or explicitly paused while we were waiting.
+		return
+	}
+	if r.mode == "sync" {
+		a.connectTakeLead()
+	}
+	a.pl.ContinueAfterHold()
+}
+
+func (a *app) connectNoteLocal() {
+	r := &a.connect
+	if r.applying {
+		return
+	}
+	if r.holdingEnd {
+		r.holdingEnd = false
+		a.connectRememberLocal()
+		return
+	}
+	if r.pending == "local-load" {
+		a.connectLocalReady()
+		return
+	}
+	if r.mode == "sync" && !a.pl.Loading() && r.syncTarget == "" {
+		l := a.togetherLocal()
+		changed := l.Song != "" && connectLocalChanged(l, r.local)
+		if !r.syncLead && !r.snap.Connected() && r.local.song != "" && changed {
+			a.connectTakeLead()
+		}
+		if r.syncLead {
+			if changed {
+				r.syncDirty = true
+				a.connectRememberLocal()
+			}
+			a.connectPublishLocal()
+			return
+		}
+	}
+	if !a.connectReady() || a.pl.Loading() {
+		return
+	}
+	if r.syncTarget != "" {
+		target := r.syncTarget
+		r.syncTarget = ""
+		if a.pl.Choice() == r.syncChoice {
+			cur := a.pl.Current()
+			if cur == nil || cur.ID != target || a.pl.Err() != "" {
+				r.mode, r.status = "local", "本机无法播放手机曲目，已停止同步"
+			}
+			a.connectRememberLocal()
+			return
+		}
+	}
+	if r.mode == "phone" && a.pl.Playing() {
+		r.status = "正在接回本机…"
+		a.connectSend("takeover", map[string]any{"action": "pause"})
+		return
+	}
+	if r.mode != "sync" {
+		return
+	}
+	l := a.togetherLocal()
+	if l.Song == "" {
+		return
+	}
+	old := r.local
+	a.connectRememberLocal()
+	if l.Song != old.song || localKey(l) != old.list {
+		if v := a.connectTransfer(); v != nil {
+			a.connectSend("sync-transfer", v)
+		} else {
+			r.mode, r.status = "local", "当前队列无法同步，已回到本机播放"
+		}
+		return
+	}
+	if l.Playing != old.playing {
+		action := "pause"
+		if l.Playing {
+			action = "play"
+		}
+		a.connectPhoneAction(action)
+		return
+	}
+	if l.Playing && old.song != "" && abs64((l.Position-old.posAt(time.Now())).Milliseconds()) > 2000 {
+		a.connectSend("command", map[string]any{"action": "seek", "ms": l.Position.Milliseconds()})
+	}
+}

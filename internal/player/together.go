@@ -77,6 +77,16 @@ func (p *Player) SetPlaying(play bool) {
 	}
 }
 
+// SetPlayingAt applies a room's explicit position, including in its last second.
+func (p *Player) SetPlayingAt(from time.Duration, play bool) {
+	p.Seek(from)
+	if play && !p.playing && p.out != nil {
+		p.resume(false)
+		return
+	}
+	p.SetPlaying(play)
+}
+
 // fullOrder reports whether order holds each of 0..n-1 once.
 func fullOrder(order []int, n int) bool {
 	if len(order) != n {

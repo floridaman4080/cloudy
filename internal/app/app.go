@@ -54,6 +54,7 @@ type route struct {
 // app is the state both windows show. Everything in it is read and changed
 // on the main thread: by the views, and by goroutines through post.
 type app struct {
+	connect  connectState
 	plugins  pluginManager
 	pluginUI pluginView
 	// scrobbleStart is the song whose start NetEase was told, for its end
@@ -258,18 +259,19 @@ type app struct {
 	loginKnown    *bool         // whether the app starts at login, once asked
 	sideDragging  bool          // the sidebar's edge is being dragged
 	shownTracks   []music.Track // the songs the page lists now, for choosing among them
-	recent        recentState   // the songs played on this computer
+	recent        recentState   // local and account play history
 	cloud         cloudState    // the listener's music cloud drive
 	up            uploadState   // the songs going up to the cloud drive
 	outputList    outputList    // the audio outputs, as last listed
 	comments      commentState
 	tabCount      int // how many comments the last song with a count had
 
-	fmMode        int // the FM mode chosen, in fmModes
-	fmCoversState fmCoverStack
-	radioStarting string        // the radio asked for its first songs, or ""
-	playGen       int           // counts what was asked to play once loaded (play_request.go)
-	playlistPlay  *playlistPlay // the playlist to play once it has loaded, if one is
+	fmMode          int // the FM mode chosen, in fmModes
+	feedbackPending map[music.Ref]bool
+	fmCoversState   fmCoverStack
+	radioStarting   string        // the radio asked for its first songs, or ""
+	playGen         int           // counts what was asked to play once loaded (play_request.go)
+	playlistPlay    *playlistPlay // the playlist to play once it has loaded, if one is
 
 	volume        float64
 	volumeOpen    bool        // the volume popover of the player bar shows
@@ -596,6 +598,7 @@ func Run() error {
 			a.sleep.minutes = 0
 			a.toast = "定时结束，本首播完后已暂停"
 		}
+		a.pl.HoldAfterSong = a.connectHoldAfterSong
 		a.startPresence()
 		a.pl.Changed = func() {
 			a.keepSession()
@@ -607,6 +610,7 @@ func Run() error {
 			a.watchPerf()
 			a.syncPresence()
 			a.togetherNoteLocal()
+			a.connectNoteLocal()
 			a.scrobbleStarted()
 			a.placeTaskbarLyrics()
 			// 暂停后的桌面歌词已停止定时刷新，恢复播放时需唤醒其他窗口。
@@ -746,6 +750,9 @@ func Run() error {
 		}
 	}
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		if a.connect.client != nil {
+			a.connect.client.Close()
+		}
 		a.stopAutomation()
 		a.closeSongRecognition()
 		a.closePrivateMessages()

@@ -328,6 +328,12 @@ func load(dir, dataDir string, official bool, h Host) (*Plugin, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The trial's adapter shares the bundled plugin's session and request
+	// helpers. Leave installed files and other versions untouched.
+	songActions := official && m.ID == music.NetEase && supportsSongActions(source)
+	if songActions {
+		source = append(source, netEaseActions...)
+	}
 	compile := moejs.Compile
 	if strings.HasSuffix(m.Main, ".ts") {
 		compile = moejs.CompileTS
@@ -368,6 +374,9 @@ func load(dir, dataDir string, official bool, h Host) (*Plugin, error) {
 		storage:      map[string]json.RawMessage{},
 	}
 	p.initGroups()
+	if songActions {
+		p.ext.SongActions = netEaseSongs{p}
+	}
 
 	p.life, p.stop = context.WithCancel(context.Background())
 	p.account, p.cancelAccount = context.WithCancel(p.life)

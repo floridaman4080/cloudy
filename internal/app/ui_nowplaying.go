@@ -909,6 +909,8 @@ func (a *app) radioChip(name string) {
 	switch {
 	case name == heartRadio:
 		icon, exit = iconHeartFill, "退出心动模式"
+	case isSimilarRadio(name):
+		exit = "退出相似歌曲漫游"
 	case isRoam(name):
 		exit = "退出风格漫游"
 	}

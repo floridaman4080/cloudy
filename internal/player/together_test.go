@@ -10,6 +10,33 @@ import (
 	"github.com/nya-owo/cloudy/internal/music"
 )
 
+// A follower waits at the song's end instead of repeating it or advancing while the phone leads.
+func TestShareFollowerWaitsAtEnd(t *testing.T) {
+	p := New(func(func()) {})
+	p.Cue([]music.Track{{Source: music.NetEase, ID: "1"}, {Source: music.NetEase, ID: "2"}})
+	p.Hold(time.Minute)
+	p.repeat = RepeatOne
+	p.HoldAfterSong = func() bool { return true }
+	p.ended()
+	if p.Playing() || p.Current().ID != "1" || p.Position() != time.Minute {
+		t.Fatal("follower did not wait for the remote leader")
+	}
+}
+
+// Falling back from a remote hold still respects sequential playback's last track.
+func TestShareFollowerContinuesAtQueueEnd(t *testing.T) {
+	p := New(func(func()) {})
+	p.Cue([]music.Track{{Source: music.NetEase, ID: "1"}})
+	p.Hold(time.Minute)
+	p.repeat = RepeatOff
+	p.HoldAfterSong = func() bool { return true }
+	p.ended()
+	p.ContinueAfterHold()
+	if p.Playing() || p.Current().ID != "1" || p.Position() != time.Minute {
+		t.Fatal("continuing past the queue's last song ignored sequential mode")
+	}
+}
+
 // A room's list takes the queue's place in the room's order and mode, and
 // the song it names plays from where the room is, paused if the room is.
 func TestShareTakesTheRoomsList(t *testing.T) {

@@ -39,7 +39,7 @@ func share(method string) bool {
 	case "signIn", "signOut", "like", "likeEpisode", "createPlaylist",
 		"renamePlaylist", "deletePlaylist", "addToPlaylist", "removeFromPlaylist", "movePlaylistTrack", "savePlaylist", "followArtist", "saveAlbum",
 		"subscribeShow", "likeComment", "postComment", "played", "setSetting", "action",
-		"cloudy.membership.importCookie", "cloudy.discover.dislike", "cloudy.discover.saveStyleTags", "cloudy.radio.trash",
+		"cloudy.membership.importCookie", "cloudy.discover.dislike", "cloudy.discover.saveStyleTags", "cloudy.radio.trash", "notInterested",
 		"cloudy.library.moveTracks", "cloudy.threads.post", "cloudy.threads.delete", "cloudy.threads.like",
 		"cloudy.messages.send", "cloudy.messages.read",
 		"cloudy.together.create", "cloudy.together.accept", "cloudy.together.invite", "cloudy.together.heartbeat",
@@ -62,7 +62,7 @@ func callBudget(ctx context.Context, method string) time.Duration {
 		return 4 * time.Second
 	case "lyrics", "cloudy.cloud.lyrics", "cover":
 		return 5 * time.Second
-	case "cloudy.radio.fm":
+	case "cloudy.radio.fm", "similarFM":
 		return 8 * time.Second
 	case "cloudy.together.sync", "cloudy.together.heartbeat", "cloudy.together.send", "cloudy.together.replace":
 		return 3 * time.Second
@@ -104,7 +104,7 @@ func (p *Plugin) callContext(ctx context.Context, method string, params, out any
 	// Calls made for the account stop when it changes, and never share a
 	// flight with the next account's.
 	accountCall := strings.HasPrefix(method, "cloudy.messages.") || strings.HasPrefix(method, "cloudy.together.") ||
-		method == "cloudy.cloud.upload"
+		method == "cloudy.cloud.upload" || method == "notInterested" || method == "similarFM"
 	changeAccount := method == "signIn" || method == "signOut"
 	importCookie := method == "cloudy.membership.importCookie"
 	parent := p.life

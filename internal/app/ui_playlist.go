@@ -691,14 +691,20 @@ func (a *app) listSorting(open bool) {
 	})
 	sort := ui.ButtonBase().FocusRing(false).Label("排序").Style(s.Height(32), s.PaddingX(12), s.Gap(6), s.Radius(999), s.Align(s.Center),
 		s.Background(pal.hover), s.Hover(s.Background(pal.press)), turnColors)
+	sortName := func(i int) string {
+		if i == 0 && a.route.page == pageRecent {
+			return "按播放时间"
+		}
+		return plSorts[i]
+	}
 	sort.Children(func() {
-		ui.Text(now(func() string { return plSorts[v.sort] })).Style(s.FontSize(12.5), s.SingleLine(true))
+		ui.Text(now(func() string { return sortName(v.sort) })).Style(s.FontSize(12.5), s.SingleLine(true))
 		ui.Icon(iconDown).Style(square(12), s.TextColor(pal.muted))
 	})
 	sort.OnClick(func() {
 		acts := make([]menuAction, len(plSorts))
-		for i, label := range plSorts {
-			acts[i] = menuAction{label: label, checked: i == v.sort, do: func() { v.sort = i }}
+		for i := range plSorts {
+			acts[i] = menuAction{label: sortName(i), checked: i == v.sort, do: func() { v.sort = i }}
 		}
 		a.menuBelow(sort, false, [][]menuAction{acts}, nil)
 	})

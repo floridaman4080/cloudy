@@ -75,9 +75,13 @@ func (a *app) loginEnds() <-chan struct{} {
 
 // signedIn shows what is personal to prof, or to nobody.
 func (a *app) signedIn(prof *music.Account) {
+	a.connectStop()
 	a.nextLogin()
 	a.privKnown, a.privAsked = nil, nil
-	a.recent.invalidate()
+	a.recent.resetAccount()
+	if a.batch.songs && a.batch.at.page == pageRecent {
+		a.batch = batchSelection{}
+	}
 	a.resetPrivateMessages()
 	for _, e := range a.likeEdits {
 		if e.timer != nil {
@@ -87,6 +91,7 @@ func (a *app) signedIn(prof *music.Account) {
 	a.likeNext = time.Time{}
 	a.cancelRadioStart()
 	a.profile = prof
+	a.feedbackPending = nil
 	accountUID.Store(a.uid())
 	if prof != nil {
 		mainAccountID.Store(&prof.ID)

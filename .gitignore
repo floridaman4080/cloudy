@@ -4,4 +4,7 @@ mygo_windows_*.syso
 /cloudy
 /cloudy.exe
 /node_modules/
+/internal/connect/sidecar/node_modules/
+/resources/windows-amd64/connect-runtime/
+/resources/windows-amd64/.connect-runtime.*/
 .DS_Store

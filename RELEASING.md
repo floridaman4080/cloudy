@@ -104,6 +104,19 @@ A release (a version without `-preview.`) says nothing of plugins or other sourc
 
 Its `minVersion` must not be above the version being released, or the app cannot load it.
 
+## Windows x64 cross-device playback
+
+The Windows builds run `bash scripts/connect-runtime.sh` before MyGo.
+It stages the pinned Node runtime, native NIM SDK and bundled NetEase
+plugin under `resources/windows-amd64/connect-runtime`. MyGo takes that
+directory into the Windows x64 installer and update archive. The other
+targets use their own platform resources.
+
+Run `bash scripts/connect-trial.sh /path/to/output` from a checkout of the
+repository to make the `1.5.6-test.5` portable trial. The scripts use
+Node 24, npm, curl and unzip. The trial also uses Go and zip. Allow access
+to Node.js, npm and the SDK download hosts selected by `node-nim`.
+
 ## The speech recognition libraries
 
 Podcast captions run sherpa-onnx, whose libraries the app downloads with the model from the `sherpa-onnx-<version>` release, not from the app's own. They only change with sherpa-onnx's version, in `scripts/sherpa`. Then pack them again, commit the `internal/speech/natives.go` it writes, and upload them as a prerelease, which never becomes the latest that updates look for:

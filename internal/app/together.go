@@ -551,6 +551,9 @@ func (a *app) togetherLeft(end togetherEnd) {
 // togetherEnter takes the listener into room and starts keeping in step
 // with it. quiet is for a room found again, as after a restart.
 func (a *app) togetherEnter(room together.Room, quiet bool) {
+	if a.connect.client != nil {
+		a.connectStop()
+	}
 	t := &a.together
 	a.togetherStop()
 	t.in, t.room, t.fresh, t.natural = true, room, true, false
@@ -912,7 +915,7 @@ func (a *app) togetherNoteLocal() {
 // togetherCrossfade is how long songs fade into each other: not at all in a
 // room, where the two would change songs at different times.
 func (a *app) togetherCrossfade() time.Duration {
-	if a.together.in {
+	if a.together.in || a.connect.mode == "sync" {
 		return 0
 	}
 	return a.crossfade()
@@ -991,4 +994,6 @@ func friendsOf(convs []music.Conversation) []music.User {
 // togetherSmart reports whether songs go into each other by how they end
 // and begin: not in a room, where skipping a song's silence would put the
 // two out of step.
-func (a *app) togetherSmart() bool { return !a.together.in && a.smartTransition() }
+func (a *app) togetherSmart() bool {
+	return !a.together.in && a.connect.mode != "sync" && a.smartTransition()
+}

@@ -64,6 +64,8 @@ type Player struct {
 	// going on; SongStopped, if set, hears that it did.
 	StopAfterSong bool
 	SongStopped   func()
+	// HoldAfterSong lets a remote playback leader pick the next song.
+	HoldAfterSong func() bool
 	// PodcastSpeed is how fast episodes play, their pitch kept: 0 or 1 as
 	// recorded. Songs play as they are.
 	PodcastSpeed float64
@@ -93,12 +95,13 @@ type Player struct {
 
 	// A radio goes on with the tracks its feed gives, as the queue nears
 	// its end, for as long as nothing else is played.
-	radio    string
-	feed     func(got func([]music.Track))
-	radioGen int  // counts radios, to drop what an old one gives
-	choice   int  // counts what the listener chose to play (Choice)
-	feeding  bool // the feed is asked
-	awaiting bool // at the queue's end, for what the feed gives
+	radio       string
+	beforeRadio *radioReturn
+	feed        func(got func([]music.Track))
+	radioGen    int  // counts radios, to drop what an old one gives
+	choice      int  // counts what the listener chose to play (Choice)
+	feeding     bool // the feed is asked
+	awaiting    bool // at the queue's end, for what the feed gives
 
 	// cover is the track's cover image as fetched, once it is, and coverOf
 	// the track it is of.
@@ -351,6 +354,25 @@ func (p *Player) ended() {
 		p.sync()
 		return
 	}
+	if p.HoldAfterSong != nil && p.HoldAfterSong() {
+		p.playing = false
+		p.sync()
+		return
+	}
+	p.continueAfterSong()
+}
+
+// ContinueAfterHold advances as a natural ending would when a remote leader
+// stopped responding, without reporting the same listen a second time.
+func (p *Player) ContinueAfterHold() {
+	if p.playing || p.track == nil {
+		return
+	}
+	p.playing = true
+	p.continueAfterSong()
+}
+
+func (p *Player) continueAfterSong() {
 	if p.playAgain() {
 		return
 	}
@@ -474,7 +496,12 @@ func (p *Player) EndRadio() {
 		return
 	}
 	awaiting := p.awaiting
+	back := p.beforeRadio
 	p.endRadio()
+	if back != nil && p.track != nil {
+		p.resumeAfterRadio(back, awaiting)
+		return
+	}
 	if p.at >= 0 && p.at+1 < len(p.order) {
 		kept := make([]music.Track, p.at+1)
 		for i, k := range p.order[:p.at+1] {
@@ -493,6 +520,7 @@ func (p *Player) EndRadio() {
 }
 
 func (p *Player) endRadio() {
+	p.beforeRadio = nil
 	p.radioGen++
 	p.radio, p.feed, p.feeding, p.awaiting = "", nil, false, false
 }
