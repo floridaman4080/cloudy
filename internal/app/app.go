@@ -587,10 +587,7 @@ func Run() error {
 			a.sleep.minutes = 0
 			a.toast = "定时结束，本首播完后已暂停"
 		}
-		a.pl.HoldAfterSong = func() bool {
-			a.connect.holdingEnd = a.connect.mode == "sync"
-			return a.connect.holdingEnd
-		}
+		a.pl.HoldAfterSong = a.connectHoldAfterSong
 		a.startPresence()
 		a.pl.Changed = func() {
 			a.keepSession()

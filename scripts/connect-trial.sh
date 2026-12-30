@@ -9,7 +9,7 @@ if [[ $# != 1 ]]; then
 fi
 mkdir -p -- "$1"
 out=$(cd -- "$1" && pwd)
-version=1.5.6-test.3
+version=1.5.6-test.4
 name="Cloudy-$version-windows-x64"
 work=$(mktemp -d "$out/.$name.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT

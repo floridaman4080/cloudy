@@ -359,6 +359,20 @@ func (p *Player) ended() {
 		p.sync()
 		return
 	}
+	p.continueAfterSong()
+}
+
+// ContinueAfterHold advances as a natural ending would when a remote leader
+// stopped responding, without reporting the same listen a second time.
+func (p *Player) ContinueAfterHold() {
+	if p.playing || p.track == nil {
+		return
+	}
+	p.playing = true
+	p.continueAfterSong()
+}
+
+func (p *Player) continueAfterSong() {
 	if p.playAgain() {
 		return
 	}

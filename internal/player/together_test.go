@@ -23,6 +23,20 @@ func TestShareFollowerWaitsAtEnd(t *testing.T) {
 	}
 }
 
+// Falling back from a remote hold still respects sequential playback's last track.
+func TestShareFollowerContinuesAtQueueEnd(t *testing.T) {
+	p := New(func(func()) {})
+	p.Cue([]music.Track{{Source: music.NetEase, ID: "1"}})
+	p.Hold(time.Minute)
+	p.repeat = RepeatOff
+	p.HoldAfterSong = func() bool { return true }
+	p.ended()
+	p.ContinueAfterHold()
+	if p.Playing() || p.Current().ID != "1" || p.Position() != time.Minute {
+		t.Fatal("continuing past the queue's last song ignored sequential mode")
+	}
+}
+
 // A room's list takes the queue's place in the room's order and mode, and
 // the song it names plays from where the room is, paused if the room is.
 func TestShareTakesTheRoomsList(t *testing.T) {

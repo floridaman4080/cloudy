@@ -131,6 +131,62 @@ func TestConnectSyncReconcilesAfterReconnect(t *testing.T) {
 	}
 }
 
+// If the phone app was closed with its room still connected, the local queue
+// continues after the grace period rather than waiting forever at the end.
+func TestConnectSyncContinuesWhenPhoneDoesNotAdvance(t *testing.T) {
+	a, loads := togetherLoadingApp(t)
+	a.together.in = false
+	a.pl.Changed = a.connectNoteLocal
+	c := connectTestRoom(a)
+	a.connect.mode = "sync"
+	if !a.connectHoldAfterSong() {
+		t.Fatal("did not wait for the phone to advance")
+	}
+	wait := a.connect.endWait
+	a.pl.SetPlaying(false)
+	a.connectEndTimeout(wait)
+	loads.settle(t, a, 1)
+	if a.connect.mode != "local" || a.pl.Current().ID != "2" || !a.pl.Playing() || len(c.calls) != 0 {
+		t.Fatalf("local continuation failed: mode %q, song %v, playing %v, calls %v", a.connect.mode, a.pl.Current(), a.pl.Playing(), c.calls)
+	}
+}
+
+// A phone that advanced, or explicitly paused, during the grace period keeps
+// the authority it had before the local song ended.
+func TestConnectSyncEndKeepsPhoneCommand(t *testing.T) {
+	for _, command := range []connect.Playback{
+		{Song: "2", Playing: true, ServerSeq: 2},
+		{Song: "1", Playing: false, ServerSeq: 2},
+	} {
+		a := newTestApp()
+		a.pl.Cue([]music.Track{privateSong("1", "一"), privateSong("2", "二")})
+		a.pl.Hold(time.Second)
+		connectTestRoom(a)
+		a.connect.mode = "sync"
+		a.connectHoldAfterSong()
+		wait := a.connect.endWait
+		a.pl.SetPlaying(false)
+		a.connect.snap.Command = &command
+		a.connectEndTimeout(wait)
+		if a.connect.mode != "sync" || a.pl.Current().ID != "1" || a.pl.Playing() {
+			t.Fatalf("overrode phone command %+v", command)
+		}
+	}
+}
+
+// Losing the room before a natural ending needs no wait for a phone command.
+func TestConnectSyncEndWhileDisconnected(t *testing.T) {
+	a := newTestApp()
+	a.pl.Cue([]music.Track{privateSong("1", "一"), privateSong("2", "二")})
+	a.pl.Hold(time.Second)
+	connectTestRoom(a)
+	a.connect.mode = "sync"
+	a.connect.snap.NIMConnected = false
+	if a.connectHoldAfterSong() || a.connect.mode != "local" || a.connect.endWait != nil {
+		t.Fatal("disconnected sync blocked normal local advancement")
+	}
+}
+
 // Disconnecting keeps the controller's binding so the user can sign in again.
 func TestConnectStopAndForget(t *testing.T) {
 	a := newTestApp()

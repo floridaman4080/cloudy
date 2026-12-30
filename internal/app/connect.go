@@ -27,6 +27,16 @@ type connectHandoff struct {
 	hadSession, wasPlaying bool
 }
 
+type connectEndWait struct {
+	song     music.Ref
+	choice   int
+	position time.Duration
+	sequence int64
+}
+
+// Allow the phone a full polling interval to announce its next song.
+const connectEndGrace = 4 * time.Second
+
 type connectState struct {
 	open                                    bool
 	client                                  connectClient
@@ -42,6 +52,7 @@ type connectState struct {
 	syncTarget                              string
 	syncChoice                              int
 	handoff                                 *connectHandoff
+	endWait                                 *connectEndWait
 	choice                                  int
 	transferFrom                            togetherTold
 }
@@ -563,6 +574,7 @@ func (a *app) connectSwitch(mode string) {
 	if !a.connectReady() || mode == r.mode {
 		return
 	}
+	r.endWait = nil
 	r.loadGen++
 	r.loadSong, r.loadQueue = "", nil
 	r.syncTarget = ""
@@ -610,6 +622,51 @@ func (a *app) connectPhoneAction(action string) {
 func (a *app) connectRememberLocal() {
 	l := a.togetherLocal()
 	a.connect.local = togetherTold{song: l.Song, playing: l.Playing, pos: l.Position, at: time.Now(), list: localKey(l)}
+}
+
+// A synchronised player normally waits for the phone to advance. When the
+// phone app is closed it can leave the room connected without doing so.
+func (a *app) connectHoldAfterSong() bool {
+	r := &a.connect
+	if r.mode != "sync" {
+		return false
+	}
+	if !r.snap.Connected() || r.snap.Command == nil || a.pl.Current() == nil {
+		a.connectFail("手机连接已中断，已回到本机连续播放")
+		r.mode = "local"
+		return false
+	}
+	wait := &connectEndWait{
+		song: a.pl.Current().Ref(), choice: a.pl.Choice(),
+		position: a.pl.Position(), sequence: r.snap.Command.ServerSeq,
+	}
+	r.holdingEnd, r.endWait = true, wait
+	time.AfterFunc(connectEndGrace, func() { a.post(func() { a.connectEndTimeout(wait) }) })
+	return true
+}
+
+func (a *app) connectEndTimeout(wait *connectEndWait) {
+	r := &a.connect
+	if r.endWait != wait {
+		return
+	}
+	r.endWait = nil
+	cur := a.pl.Current()
+	if cur == nil || cur.Ref() != wait.song || a.pl.Choice() != wait.choice ||
+		a.pl.Playing() || a.pl.Loading() || abs64((a.pl.Position()-wait.position).Milliseconds()) > 250 {
+		return
+	}
+	if r.mode != "sync" && r.mode != "" {
+		return
+	}
+	if p := r.snap.Command; r.snap.Connected() && p != nil &&
+		(p.Song != wait.song.ID || (p.ServerSeq > wait.sequence && !p.Playing)) {
+		// The phone advanced or explicitly paused while we were waiting.
+		return
+	}
+	a.connectFail("手机未继续切歌，已回到本机连续播放")
+	r.mode = "local"
+	a.pl.ContinueAfterHold()
 }
 
 func (a *app) connectNoteLocal() {
