@@ -331,8 +331,12 @@ func load(dir, dataDir string, official bool, h Host) (*Plugin, error) {
 	// The trial's adapter shares the bundled plugin's session and request
 	// helpers. Leave installed files and other versions untouched.
 	songActions := official && m.ID == music.NetEase && supportsSongActions(source)
+	nativeFM := official && m.ID == music.NetEase && supportsNativeFM(source)
 	if songActions {
 		source = append(source, netEaseActions...)
+	}
+	if nativeFM {
+		source = append(source, netEaseNativeFM...)
 	}
 	compile := moejs.Compile
 	if strings.HasSuffix(m.Main, ".ts") {
@@ -376,6 +380,8 @@ func load(dir, dataDir string, official bool, h Host) (*Plugin, error) {
 	p.initGroups()
 	if songActions {
 		p.ext.SongActions = netEaseSongs{p}
+	}
+	if nativeFM {
 		p.ext.NativeFMRoom = netEaseSongs{p}
 	}
 

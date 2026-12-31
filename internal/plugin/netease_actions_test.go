@@ -112,50 +112,7 @@ func TestTrialSongRequests(t *testing.T) {
 		case "/eapi/v3/song/detail":
 			body = `{"code":200,"songs":[{"id":83,"name":"第三首","dt":180000,"ar":[],"al":{"id":12,"name":"album"}}]}`
 		case "/eapi/listen/together/sync/list/command/report":
-			data, err := io.ReadAll(r.Body)
-			if err != nil {
-				t.Fatal(err)
-			}
-			form, err := url.ParseQuery(string(data))
-			if err != nil {
-				t.Fatal(err)
-			}
-			ciphertext, err := hex.DecodeString(form.Get("params"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			cipher, err := aes.NewCipher([]byte("e82ckenh8dichen8"))
-			if err != nil || len(ciphertext)%aes.BlockSize != 0 {
-				t.Fatal("invalid encrypted request", err)
-			}
-			for i := 0; i < len(ciphertext); i += aes.BlockSize {
-				cipher.Decrypt(ciphertext[i:i+aes.BlockSize], ciphertext[i:i+aes.BlockSize])
-			}
-			parts := strings.Split(string(ciphertext), "-36cd479b6b5-")
-			if len(parts) != 3 {
-				t.Fatal("invalid room request")
-			}
-			var outer struct {
-				RoomID   string `json:"roomId"`
-				Playlist string `json:"playlistParam"`
-			}
-			var list struct {
-				ListMode      string
-				ListModeParam string
-				Version       []struct {
-					UserID  int64
-					Version int64
-				}
-			}
-			var mode struct {
-				FMRcmdUID int64 `json:"fmRcmdUid"`
-				Init      bool
-				ListMode  string
-			}
-			if json.Unmarshal([]byte(parts[1]), &outer) != nil || json.Unmarshal([]byte(outer.Playlist), &list) != nil || json.Unmarshal([]byte(list.ListModeParam), &mode) != nil ||
-				outer.RoomID != "room" || list.ListMode != "FM" || mode.FMRcmdUID != 7 || !mode.Init || mode.ListMode != "FM" || len(list.Version) != 1 || list.Version[0].UserID != 7 || list.Version[0].Version != 2 {
-				t.Fatalf("native FM parameters were not encoded correctly: %+v, %+v", list, mode)
-			}
+			checkNativeFMRequest(t, r)
 			body = `{"code":200,"data":{"success":true}}`
 		default:
 			t.Errorf("unexpected route %q", r.URL.Path)
@@ -183,5 +140,90 @@ func TestTrialSongRequests(t *testing.T) {
 	}
 	if !slices.Equal(calls, []string{"/eapi/common/resource/dislike/reason", "/eapi/common/feed/resource/dislike", "/eapi/v1/radio/get", "/eapi/v3/song/detail", "/eapi/listen/together/sync/list/command/report"}) {
 		t.Fatal(calls)
+	}
+}
+
+// Check the wire payload using the fixture only. No real credential is loaded.
+func checkNativeFMRequest(t *testing.T, r *http.Request) {
+	t.Helper()
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	form, err := url.ParseQuery(string(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := hex.DecodeString(form.Get("params"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := aes.NewCipher([]byte("e82ckenh8dichen8"))
+	if err != nil || len(ciphertext)%aes.BlockSize != 0 {
+		t.Fatal("invalid encrypted request", err)
+	}
+	for i := 0; i < len(ciphertext); i += aes.BlockSize {
+		cipher.Decrypt(ciphertext[i:i+aes.BlockSize], ciphertext[i:i+aes.BlockSize])
+	}
+	parts := strings.Split(string(ciphertext), "-36cd479b6b5-")
+	if len(parts) != 3 {
+		t.Fatal("invalid room request")
+	}
+	var outer struct {
+		RoomID   string `json:"roomId"`
+		Playlist string `json:"playlistParam"`
+	}
+	var list struct {
+		ListMode      string
+		ListModeParam string
+		Version       []struct {
+			UserID  int64
+			Version int64
+		}
+	}
+	var mode struct {
+		FMRcmdUID int64 `json:"fmRcmdUid"`
+		Init      bool
+		ListMode  string
+	}
+	if json.Unmarshal([]byte(parts[1]), &outer) != nil || json.Unmarshal([]byte(outer.Playlist), &list) != nil || json.Unmarshal([]byte(list.ListModeParam), &mode) != nil ||
+		outer.RoomID != "room" || list.ListMode != "FM" || mode.FMRcmdUID != 7 || !mode.Init || mode.ListMode != "FM" || len(list.Version) != 1 || list.Version[0].UserID != 7 || list.Version[0].Version != 2 {
+		t.Fatalf("native FM parameters were not encoded correctly: %+v, %+v", list, mode)
+	}
+}
+
+// The installed official plugin may be newer than the bundle. When provided,
+// load its signed code with an isolated profile and a synthetic account.
+func TestInstalledNativeFMRoom(t *testing.T) {
+	dir := os.Getenv("CLOUDY_NATIVE_FM_TEST_PLUGIN")
+	if dir == "" {
+		t.Skip("set CLOUDY_NATIVE_FM_TEST_PLUGIN to an installed signed NetEase bundle")
+	}
+	p, err := Load(dir, t.TempDir(), Host{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.storage = map[string]json.RawMessage{"account": json.RawMessage(`{"id":"7"}`), "cookies": json.RawMessage(`{"MUSIC_U":"fixture"}`)}
+	orig := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = orig })
+	called := 0
+	http.DefaultTransport = songTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/eapi/listen/together/sync/list/command/report" {
+			t.Fatalf("unexpected route %q", r.URL.Path)
+		}
+		checkNativeFMRequest(t, r)
+		called++
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":200,"data":{"success":true}}`)), Request: r}, nil
+	})
+	native := p.Ext().NativeFMRoom
+	if native == nil {
+		t.Fatal("installed official plugin did not load native FM adapter")
+	}
+	if err = native.ReplaceFM(t.Context(), "7", "room", music.RoomList{Display: []string{"42", "83"}, Mode: music.RoomOrderLoop, Versions: []music.RoomVersion{{User: "7", Version: 2}}}); err != nil {
+		t.Fatal(err)
+	}
+	if called != 1 {
+		t.Fatalf("expected one native FM request, received %d", called)
 	}
 }

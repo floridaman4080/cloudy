@@ -12,10 +12,23 @@ import (
 //go:embed netease_actions.js
 var netEaseActions string
 
+//go:embed netease_native_fm.js
+var netEaseNativeFM string
+
 // The adapter depends on private names in the 0.1.3 bundle. Require a
 // verified release AND this exact build, even if another claims its version.
 func supportsSongActions(source []byte) bool {
 	return fmt.Sprintf("%x", sha256.Sum256(source)) == "8914bc43f6415ca6d845e69935044f0144a53a7e77878d2c58aceffbee2dd6b2"
+}
+
+// The native-room adapter uses the same helper signatures in verified
+// NetEase releases 0.1.3 and 0.1.6, independently of the song adapter.
+func supportsNativeFM(source []byte) bool {
+	switch fmt.Sprintf("%x", sha256.Sum256(source)) {
+	case "8914bc43f6415ca6d845e69935044f0144a53a7e77878d2c58aceffbee2dd6b2", "7c850c44ccf786e5da2acab39bb85cd84b06fbae98aea336b0e003a7f668f17f":
+		return true
+	}
+	return false
 }
 
 type netEaseSongs struct{ *Plugin }
