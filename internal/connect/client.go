@@ -33,17 +33,19 @@ type Playback struct {
 }
 
 type Snapshot struct {
-	RoomID            string    `json:"roomId"`
-	Status            string    `json:"status"`
-	RoomPresent       bool      `json:"roomPresent"`
-	MemberCount       int       `json:"memberCount"`
-	MainPresent       bool      `json:"mainPresent"`
-	ControllerPresent bool      `json:"controllerPresent"`
-	NIMConnected      bool      `json:"nimConnected"`
-	Command           *Playback `json:"command"`
-	Queue             []string  `json:"queue"`
-	Random            []string  `json:"random"`
-	Mode              string    `json:"mode"`
+	RoomID                   string    `json:"roomId"`
+	Status                   string    `json:"status"`
+	RoomPresent              bool      `json:"roomPresent"`
+	MemberCount              int       `json:"memberCount"`
+	MainPresent              bool      `json:"mainPresent"`
+	ControllerPresent        bool      `json:"controllerPresent"`
+	NIMConnected             bool      `json:"nimConnected"`
+	Command                  *Playback `json:"command"`
+	Queue                    []string  `json:"queue"`
+	Random                   []string  `json:"random"`
+	Mode                     string    `json:"mode"`
+	ControllerVersion        int64     `json:"controllerVersion"`
+	ControllerVersionPending bool      `json:"controllerVersionPending"`
 }
 
 func (s Snapshot) Connected() bool {

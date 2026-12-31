@@ -33,7 +33,8 @@ func connectTestRoom(a *app) *testConnectClient {
 	a.connect = connectState{client: c, main: "1", name: "测试小号", snap: connect.Snapshot{
 		RoomPresent: true, MainPresent: true, ControllerPresent: true, MemberCount: 2,
 		Status: "CONNECTED", NIMConnected: true, Queue: []string{"1", "2", "3"}, Mode: music.RoomOrderLoop,
-		Command: &connect.Playback{Song: "1", Playing: true, ServerSeq: 1, Actor: "phone-main"},
+		ControllerVersion: 1,
+		Command:           &connect.Playback{Song: "1", Playing: true, ServerSeq: 1, Actor: "phone-main"},
 	}}
 	return c
 }
@@ -106,6 +107,37 @@ func TestConnectRadioKeepsRefillingOnPhoneCommands(t *testing.T) {
 	feed(batch(7))
 	if len(a.pl.Queue()) != 9 || len(client.calls) != 3 || client.calls[2]["action"] != "queue" || a.pl.RadioGeneration() != gen {
 		t.Fatalf("second refill did not extend the queue: %d, %v", len(a.pl.Queue()), client.calls)
+	}
+}
+
+// Earlier builds could upload the right songs without advancing the
+// controller's version. Repair that matching list exactly once.
+func TestConnectRadioRepairsMissingRoomListVersion(t *testing.T) {
+	a := newTestApp()
+	a.pl.Cue([]music.Track{privateSong("1", "一"), privateSong("2", "二"), privateSong("3", "三")})
+	a.pl.AttachRadio(fmRadio(music.FMDefault), func(func([]music.Track)) {})
+	client := connectTestRoom(a)
+	a.connect.mode = "sync"
+	a.connect.snap.ControllerVersion = 0
+	a.connect.snap.Command.Playing = false
+	a.connectRememberLocal()
+	a.connectSyncRadioQueue()
+	if len(client.calls) != 1 || client.calls[0]["action"] != "queue" || client.calls[0]["repairVersion"] != true {
+		t.Fatalf("did not repair the unversioned room list: %v", client.calls)
+	}
+	snapshot := a.connect.snap
+	snapshot.ControllerVersion = 1
+	connectTestEvent(t, a, "HTTP_OBSERVED", snapshot)
+	connectTestEvent(t, a, "QUEUE_SYNCED", map[string]any{"id": a.connect.request, "applied": true})
+	if len(client.calls) != 1 || a.connect.pending != "" || a.pl.Radio() == "" {
+		t.Fatalf("repair repeatedly published or ended radio: %v", client.calls)
+	}
+	// Merely seeing the updated tracks is insufficient if the version is
+	// still older than the one sent to the service.
+	snapshot.ControllerVersionPending = true
+	connectTestEvent(t, a, "HTTP_OBSERVED", snapshot)
+	if len(client.calls) != 2 || client.calls[1]["repairVersion"] != true {
+		t.Fatalf("unconfirmed version was not retried: %v", client.calls)
 	}
 }
 

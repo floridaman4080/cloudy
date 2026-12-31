@@ -874,11 +874,13 @@ func (a *app) connectSyncRadioQueue() {
 		return
 	}
 	mode := v["mode"].(string)
-	if slices.Equal(v["queue"].([]string), r.snap.Queue) && mode == r.snap.Mode &&
-		(mode != music.RoomRandom || slices.Equal(v["random"].([]string), r.snap.Random)) {
+	matches := slices.Equal(v["queue"].([]string), r.snap.Queue) && mode == r.snap.Mode &&
+		(mode != music.RoomRandom || slices.Equal(v["random"].([]string), r.snap.Random))
+	if matches && r.snap.ControllerVersion > 0 && !r.snap.ControllerVersionPending {
 		return
 	}
 	v["action"] = "queue"
+	v["repairVersion"] = matches
 	// The server may announce the updated queue only on a later poll.
 	r.radioRetryAt = time.Now().Add(3 * time.Second)
 	a.connectSend("sync-radio-queue", v)

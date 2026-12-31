@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 
 const plugin = `
 import { existsSync } from "node:fs";
-let active=process.env.CLOUDY_TEST_EXISTING_ROOM, command, list={display:["1","2"],mode:"ORDER_LOOP"};
+let active=process.env.CLOUDY_TEST_EXISTING_ROOM, command, list={display:["1","2"],mode:"ORDER_LOOP",versions:[{user:"1",version:10}]}, delayedVersions;
 if(active){
  globalThis.testRoom=active;
  command={song:"1",playing:true,progress:10000,type:"PLAY",user:"1",serverSeq:Date.now()-5000};
@@ -34,11 +34,25 @@ export const cloudy = {together:{
   active=room;
   globalThis.testRoom=room;
   command={song:"1",playing:true,progress:0,type:"PLAY",user:"1",serverSeq:1};
-  list={display:["1","2"],mode:"ORDER_LOOP"};
+  list={display:["1","2"],mode:"ORDER_LOOP",versions:[{user:"1",version:10}]};
   return {id:room};
  },
- async sync() {return {command,list}},
- async replace(input) {list=input.list},
+ async sync() {
+  const result={command,list};
+  if(delayedVersions){list={...list,versions:delayedVersions};delayedVersions=undefined;}
+  return result;
+ },
+ async replace(input) {
+  const oldVersion=list.versions?.find(v=>v.user==="2")?.version??0;
+  const newVersion=input.list.versions.find(v=>v.user==="2")?.version;
+  const phoneVersion=input.list.versions.find(v=>v.user==="1")?.version;
+  if(newVersion!==oldVersion+1||phoneVersion!==10)throw Error("playlist version did not advance or lost phone version");
+  if(input.list.display.length===6){
+   // NetEase can return the new songs before the new version is visible.
+   delayedVersions=input.list.versions;
+   list={...input.list,versions:list.versions};
+  }else{list=input.list;}
+ },
  async heartbeat() {return {next:5000}},
  async send({report}) {
   command={...report,user:"2",clientSeq:report.seq,serverSeq:Date.now()};
@@ -125,9 +139,15 @@ test("the sidecar confirms playback, recovers the same room, and resets when joi
  assert.ok(transferred.progress>=3500);
  assert.equal(observed.includes("CONFIRMED"),false);
  const beforeQueue=observed.filter(event=>event==="NIM_EVENT").length;
+ // An old build may already have uploaded the right list without adding
+ // the controller's version. Repair it without issuing playback commands.
+ send({action:"queue",id:10,queue:["1","2"],random:[],mode:"ORDER_LOOP",song:"2",repairVersion:true});
+ assert.deepEqual(await read("QUEUE_SYNCED"),{id:10,applied:true});
+ assert.equal(lastSnapshot.controllerVersion,1);
  send({action:"queue",id:8,queue:["1","2","3","4","5"],random:[],mode:"ORDER_LOOP",song:"2"});
  assert.deepEqual(await read("QUEUE_SYNCED"),{id:8,applied:true});
  assert.deepEqual(lastSnapshot.queue,["1","2","3","4","5"]);
+ assert.equal(lastSnapshot.controllerVersion,2);
  assert.equal(lastSnapshot.command.song,"2");
  assert.equal(lastSnapshot.command.serverSeq,transferred.serverSeq);
  assert.equal(observed.filter(event=>event==="NIM_EVENT").length,beforeQueue);
@@ -135,6 +155,16 @@ test("the sidecar confirms playback, recovers the same room, and resets when joi
  send({action:"queue",id:9,queue:["1","3"],random:[],mode:"ORDER_LOOP",song:"1"});
  assert.deepEqual(await read("QUEUE_SYNCED"),{id:9,applied:false});
  assert.deepEqual(lastSnapshot.queue,["1","2","3","4","5"]);
+ // The next genuine radio batch advances the controller's version again.
+ send({action:"queue",id:11,queue:["1","2","3","4","5","6"],random:[],mode:"ORDER_LOOP",song:"2"});
+ assert.deepEqual(await read("QUEUE_SYNCED"),{id:11,applied:false});
+ assert.equal(lastSnapshot.controllerVersion,2);
+ assert.equal(lastSnapshot.controllerVersionPending,true);
+ send({action:"snapshot",id:12});
+ await read("SNAPSHOT");
+ assert.equal(lastSnapshot.controllerVersion,3);
+ assert.equal(lastSnapshot.controllerVersionPending,false);
+ assert.equal(lastSnapshot.command.serverSeq,transferred.serverSeq);
  await writeFile(missing,"");
  assert.equal((await read("ROOM_ENDED")).recovering,true);
  await unlink(missing);

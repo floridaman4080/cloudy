@@ -18,6 +18,7 @@ const allowed=new Set([
 ]);
 let capturedChatRoom=null, capturedRoom=null, qrMade=false, scanned=false;
 let controller, nimAccount, room, recoveringRoom, chatRoom, command, latest, observedAt=0;
+let listVersionRoom, listVersion=0;
 let seq=0, beatAt=0, interval, lastLine="", pending=Promise.resolve(), running=true, polling=false, retryAt=0, serverOffset=null;
 const echoes=new Map();
 const out=(label,value={})=>console.log("PROBE "+label+" "+JSON.stringify(value));
@@ -145,7 +146,8 @@ function summarize(value){
  const commandAge=observedAt-(c?.serverSeq??0);
  const anchor=serverOffset!==null && c?.serverSeq>0 ? Math.min(observedAt,c.serverSeq+serverOffset) :
   c?.playing&&commandAge>=0&&commandAge<600000 ? c.serverSeq : observedAt;
- return {command:c?{song:c.song,former:c.former,playing:c.playing,progress:c.progress,type:c.type,actor:actor(c.user),clientSeq:c.clientSeq,serverSeq:c.serverSeq,observedAt:anchor}:null,queue:value.list?.display??[],random:value.list?.random??[],mode:value.list?.mode??""};
+ const controllerVersion=ownListVersion(value.list?.versions);
+ return {command:c?{song:c.song,former:c.former,playing:c.playing,progress:c.progress,type:c.type,actor:actor(c.user),clientSeq:c.clientSeq,serverSeq:c.serverSeq,observedAt:anchor}:null,queue:value.list?.display??[],random:value.list?.random??[],mode:value.list?.mode??"",controllerVersion,controllerVersionPending:listVersionRoom===room&&controllerVersion<listVersion};
 }
 async function detachRoom(recover=false){
  recoveringRoom=recover?room:undefined;
@@ -277,11 +279,26 @@ function queueMatches(input,queue){
  return JSON.stringify(queue)===JSON.stringify(latest?.list?.display)&&mode===latest?.list?.mode&&
   (mode!=="RANDOM"||JSON.stringify(input.random)===JSON.stringify(latest?.list?.random));
 }
-async function replaceQueue(input,queue){
+function ownListVersion(versions){
+ return Math.max(0,...(versions??[]).filter(v=>String(v.user)===controller).map(v=>Number(v.version)||0));
+}
+async function replaceQueue(input,queue,repairVersion=false){
  const mode=["ORDER_LOOP","SINGLE_LOOP","RANDOM"].includes(input.mode)?input.mode:"ORDER_LOOP";
- if(!queueMatches(input,queue)){
-  await together.replace({room,list:{display:queue,random:input.random,mode,versions:latest?.list?.versions??[]}});
+ const versions=latest?.list?.versions??[];
+ const ownVersion=ownListVersion(versions);
+ const versionCurrent=ownVersion>0&&(listVersionRoom!==room||ownVersion>=listVersion);
+ if(queueMatches(input,queue)&&(!repairVersion||versionCurrent))return ownVersion;
+ // As in ordinary Together, every replacement advances the sender's
+ // version and preserves the other member's. Without it the phone can
+ // retain its cached playlist even when the service has accepted new songs.
+ if(listVersionRoom!==room){
+  listVersionRoom=room;
+  listVersion=0;
  }
+ listVersion=Math.max(listVersion,ownVersion)+1;
+ const nextVersions=[...versions.filter(v=>String(v.user)!==controller),{user:controller,version:listVersion}];
+ await together.replace({room,list:{display:queue,random:input.random,mode,versions:nextVersions}});
+ return listVersion;
 }
 async function syncQueue(input){
  const queue=checkedQueue(input);
@@ -289,11 +306,12 @@ async function syncQueue(input){
  if(!room||!command)throw new Error("暂未取得手机播放状态");
  // A radio refill supplies choices; it must not overwrite a song the
  // phone has just selected outside that list or send play/seek commands.
+ let version=0;
  if(queue.includes(command.song)){
-  await replaceQueue(input,queue);
+  version=await replaceQueue(input,queue,input.repairVersion===true);
   await observe(false);
  }
- out("QUEUE_SYNCED",{id:input.id,applied:queueMatches(input,queue)});
+ out("QUEUE_SYNCED",{id:input.id,applied:queueMatches(input,queue)&&ownListVersion(latest?.list?.versions)>=version});
 }
 async function transfer(input){
  await observe(false);
