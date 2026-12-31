@@ -19,6 +19,7 @@ const allowed=new Set([
 let capturedChatRoom=null, capturedRoom=null, qrMade=false, scanned=false;
 let controller, nimAccount, room, recoveringRoom, chatRoom, command, latest, observedAt=0;
 let listVersionRoom, listVersion=0;
+let nativeListMode="", nativeFMOwner="";
 let seq=0, beatAt=0, interval, lastLine="", pending=Promise.resolve(), running=true, polling=false, retryAt=0, serverOffset=null;
 const echoes=new Map();
 const out=(label,value={})=>console.log("PROBE "+label+" "+JSON.stringify(value));
@@ -70,6 +71,16 @@ globalThis.fetch=async(url,options)=>{
   const foundRoom=info?.roomId??data?.roomId;
   const foundChat=info?.chatRoomId??data?.chatRoomId;
   if(foundRoom&&foundChat){capturedRoom=String(foundRoom);capturedChatRoom=String(foundChat);}
+ }
+ if(target.pathname==="/eapi/listen/together/sync/playlist/get"){
+  const payload=await response.clone().json().catch(()=>null);
+  const list=payload?.data?.playlist;
+  if(list){
+   nativeListMode=String(list.listMode??"");
+   let params=list.listModeParam;
+   if(typeof params==="string")try{params=JSON.parse(params)}catch{params=null}
+   nativeFMOwner=String(params?.fmRcmdUid??"");
+  }
  }
  return response;
 };
@@ -147,13 +158,14 @@ function summarize(value){
  const anchor=serverOffset!==null && c?.serverSeq>0 ? Math.min(observedAt,c.serverSeq+serverOffset) :
   c?.playing&&commandAge>=0&&commandAge<600000 ? c.serverSeq : observedAt;
  const controllerVersion=ownListVersion(value.list?.versions);
- return {command:c?{song:c.song,former:c.former,playing:c.playing,progress:c.progress,type:c.type,actor:actor(c.user),clientSeq:c.clientSeq,serverSeq:c.serverSeq,observedAt:anchor}:null,queue:value.list?.display??[],random:value.list?.random??[],mode:value.list?.mode??"",controllerVersion,controllerVersionPending:listVersionRoom===room&&controllerVersion<listVersion};
+ return {command:c?{song:c.song,former:c.former,playing:c.playing,progress:c.progress,type:c.type,actor:actor(c.user),clientSeq:c.clientSeq,serverSeq:c.serverSeq,observedAt:anchor}:null,queue:value.list?.display??[],random:value.list?.random??[],mode:value.list?.mode??"",listMode:nativeListMode,fmOwner:actor(nativeFMOwner),controllerVersion,controllerVersionPending:listVersionRoom===room&&controllerVersion<listVersion};
 }
 async function detachRoom(recover=false){
  recoveringRoom=recover?room:undefined;
  room=undefined;command=undefined;latest=undefined;chatRoom=undefined;
  seq=0;beatAt=0;observedAt=0;lastLine="";serverOffset=null;
  capturedRoom=null;capturedChatRoom=null;
+ nativeListMode="";nativeFMOwner="";
  try{await transport.disconnect()}finally{out("ROOM_ENDED",{recovering:!!recoveringRoom})}
 }
 async function observe(heartbeat=true){
@@ -276,8 +288,17 @@ function checkedQueue(input){
 }
 function queueMatches(input,queue){
  const mode=["ORDER_LOOP","SINGLE_LOOP","RANDOM"].includes(input.mode)?input.mode:"ORDER_LOOP";
- return JSON.stringify(queue)===JSON.stringify(latest?.list?.display)&&mode===latest?.list?.mode&&
+ return (!input.clearFM||nativeListMode!=="FM")&&JSON.stringify(queue)===JSON.stringify(latest?.list?.display)&&mode===latest?.list?.mode&&
   (mode!=="RANDOM"||JSON.stringify(input.random)===JSON.stringify(latest?.list?.random));
+}
+async function awaitNativeFM(song){
+ for(let i=0;i<5;i++){
+  await observe(false);
+  if(!room||!command)throw new Error("暂未取得手机播放状态");
+  if(nativeListMode==="FM"&&actor(nativeFMOwner)==="phone-main"&&latest?.list?.display?.includes(song))return;
+  if(i<4)await new Promise(resolve=>setTimeout(resolve,450));
+ }
+ throw new Error("主账号私人漫游房间尚未确认");
 }
 function ownListVersion(versions){
  return Math.max(0,...(versions??[]).filter(v=>String(v.user)===controller).map(v=>Number(v.version)||0));
@@ -302,6 +323,11 @@ async function replaceQueue(input,queue,repairVersion=false){
 }
 async function syncQueue(input){
  const queue=checkedQueue(input);
+ if(input.nativeFM){
+  await awaitNativeFM(input.song);
+  out("QUEUE_SYNCED",{id:input.id,applied:true});
+  return;
+ }
  await observe(false);
  if(!room||!command)throw new Error("暂未取得手机播放状态");
  // A radio refill supplies choices; it must not overwrite a song the
@@ -314,10 +340,11 @@ async function syncQueue(input){
  out("QUEUE_SYNCED",{id:input.id,applied:queueMatches(input,queue)&&ownListVersion(latest?.list?.versions)>=version});
 }
 async function transfer(input){
- await observe(false);
+ if(input.nativeFM)await awaitNativeFM(input.song);
+ else await observe(false);
  if(!room||!command)throw new Error("暂未取得手机播放状态");
  const queue=checkedQueue(input);
- await replaceQueue(input,queue);
+ if(!input.nativeFM)await replaceQueue(input,queue);
  const sameSong=command.song===input.song, formerProgress=currentProgress();
  if(!sameSong)await sendReport({type:"GOTO",song:input.song,former:command.song,playing:input.playing,progress:0});
  const elapsed=input.playing&&Number.isFinite(input.observedAt)?Math.max(0,Date.now()-input.observedAt):0;

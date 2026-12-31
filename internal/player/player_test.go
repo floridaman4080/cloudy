@@ -187,6 +187,30 @@ func TestRadioRefills(t *testing.T) {
 	}
 }
 
+// A native room replaces the finite queue without cancelling the radio or
+// fetching duplicate recommendations on the local player.
+func TestShareNativeFMRoom(t *testing.T) {
+	p := &Player{Media: testMedia{}, at: -1}
+	one := music.Track{Source: music.NetEase, ID: "1"}
+	two := music.Track{Source: music.NetEase, ID: "2"}
+	three := music.Track{Source: music.NetEase, ID: "3"}
+	p.Cue([]music.Track{one, two})
+	var callback func([]music.Track)
+	requests := 0
+	feed := func(got func([]music.Track)) { callback = got; requests++ }
+	p.AttachRadio("fm:EXPLORE", feed)
+	p.UseRoomRadio("fm:EXPLORE", feed)
+	callback([]music.Track{{Source: music.NetEase, ID: "old"}})
+	p.ShareRoomRadio([]music.Track{one, two, three}, nil, ModeLoop, 0, 0, false)
+	if p.Radio() != "fm:EXPLORE" || !p.RoomRadio() || len(p.Queue()) != 3 || p.Current().ID != "1" || requests != 1 {
+		t.Fatalf("room did not adopt the FM queue: %v %q %v %d", p.Queue(), p.Radio(), p.RoomRadio(), requests)
+	}
+	p.EndRoomRadio()
+	if p.Radio() != "" || len(p.Queue()) != 3 {
+		t.Fatal("leaving room radio removed received songs")
+	}
+}
+
 // The cache gives back what it kept, at the level asked for or a better
 // one, and drops what was played longest ago once over its limit.
 func TestCache(t *testing.T) {

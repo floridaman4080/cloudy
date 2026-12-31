@@ -27,3 +27,7 @@ func (p netEaseSongs) NotInterested(ctx context.Context, user, id string) error 
 func (p netEaseSongs) SimilarFM(ctx context.Context, user, seed string, unplayed []string) ([]music.Track, error) {
 	return result[[]music.Track](ctx, p.Plugin, "similarFM", args{"user": user, "seed": seed, "unplayed": unplayed})
 }
+
+func (p netEaseSongs) ReplaceFM(ctx context.Context, user, room string, list music.RoomList) error {
+	return p.callContext(ctx, "replaceNativeFMRoom", args{"user": user, "room": room, "list": list}, nil)
+}

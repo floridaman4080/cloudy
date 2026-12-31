@@ -44,6 +44,8 @@ type Snapshot struct {
 	Queue                    []string  `json:"queue"`
 	Random                   []string  `json:"random"`
 	Mode                     string    `json:"mode"`
+	ListMode                 string    `json:"listMode"`
+	FMOwner                  string    `json:"fmOwner"`
 	ControllerVersion        int64     `json:"controllerVersion"`
 	ControllerVersionPending bool      `json:"controllerVersionPending"`
 }
@@ -51,6 +53,8 @@ type Snapshot struct {
 func (s Snapshot) Connected() bool {
 	return s.NIMConnected && s.RoomPresent && s.MainPresent && s.ControllerPresent && s.Status == "CONNECTED"
 }
+
+func (s Snapshot) NativeFM() bool { return s.ListMode == "FM" && s.FMOwner == "phone-main" }
 
 type Client struct {
 	cmd  *exec.Cmd

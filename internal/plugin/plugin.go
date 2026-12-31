@@ -376,6 +376,7 @@ func load(dir, dataDir string, official bool, h Host) (*Plugin, error) {
 	p.initGroups()
 	if songActions {
 		p.ext.SongActions = netEaseSongs{p}
+		p.ext.NativeFMRoom = netEaseSongs{p}
 	}
 
 	p.life, p.stop = context.WithCancel(context.Background())

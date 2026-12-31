@@ -12,6 +12,16 @@ import (
 // playing or paused. The track playing, when it is that one, plays on
 // where it is rather than loading again: the room changed only its list.
 func (p *Player) Share(tracks []music.Track, order []int, mode PlayMode, start int, from time.Duration, play bool) {
+	p.share(tracks, order, mode, start, from, play, false)
+}
+
+// ShareRoomRadio follows the native room's evolving FM queue without
+// discarding its radio identity or requesting a second recommendation feed.
+func (p *Player) ShareRoomRadio(tracks []music.Track, order []int, mode PlayMode, start int, from time.Duration, play bool) {
+	p.share(tracks, order, mode, start, from, play, true)
+}
+
+func (p *Player) share(tracks []music.Track, order []int, mode PlayMode, start int, from time.Duration, play bool, preserveRadio bool) {
 	if len(tracks) == 0 {
 		return
 	}
@@ -22,8 +32,8 @@ func (p *Player) Share(tracks []music.Track, order []int, mode PlayMode, start i
 			order[i] = i
 		}
 	}
-	keep := p.track != nil && p.track.Ref() == tracks[start].Ref() && p.radio == ""
-	if !keep {
+	keep := p.track != nil && p.track.Ref() == tracks[start].Ref() && (p.radio == "" || preserveRadio)
+	if !keep && !preserveRadio {
 		p.endRadio()
 	}
 	p.queue = append([]music.Track(nil), tracks...)

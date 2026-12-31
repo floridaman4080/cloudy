@@ -58,6 +58,7 @@ type connectState struct {
 	endWait                                 *connectEndWait
 	choice                                  int
 	transferFrom                            togetherTold
+	clearNativeFM                           bool
 	restoring                               bool
 	restoreRoom                             *together.Room
 }
@@ -202,6 +203,9 @@ func (a *app) connectStop() {
 	c := r.client
 	a.connectRollback()
 	*r = connectState{gen: r.gen + 1, open: r.open}
+	if a.pl.Playing() {
+		a.pl.ResumeRadioFeed()
+	}
 	if c != nil {
 		go c.Close()
 	}
@@ -220,6 +224,18 @@ func (a *app) connectForget() {
 }
 
 func (a *app) connectSend(purpose string, v map[string]any) bool {
+	if action, _ := v["action"].(string); action == "transfer" || action == "queue" {
+		if a.connectWantsNativeFM() {
+			return a.connectSendNativeFM(purpose, v)
+		}
+		if !isPersonalFM(a.pl.Radio()) && a.connect.snap.ListMode == "FM" {
+			v["clearFM"] = true
+		}
+	}
+	return a.connectSendRaw(purpose, v)
+}
+
+func (a *app) connectSendRaw(purpose string, v map[string]any) bool {
 	r := &a.connect
 	r.request++
 	r.pending = purpose
@@ -332,12 +348,28 @@ func (a *app) connectEvent(e connect.Event) {
 		}
 		wasConnected := r.snap.Connected()
 		wasMainPresent := r.snap.MainPresent
+		wasNativeFM := r.snap.NativeFM()
 		if old := r.snap.Command; old != nil && (v.Command == nil || v.Command.ServerSeq <= old.ServerSeq) {
 			v.Command = old
 		}
 		r.snap = v
+		if v.ListMode == "" && r.pending == "" && r.mode == "sync" && a.pl.RoomRadio() &&
+			(wasNativeFM || v.Command != nil && v.Command.Actor == "phone-main") {
+			// The phone explicitly left its native roaming list. Keep the
+			// ordinary room queue rather than silently re-enabling FM.
+			a.pl.EndRoomRadio()
+		}
 		if e.Kind == "JOIN_RESULT" {
 			a.connectSaveMode()
+		}
+		if r.clearNativeFM && r.mode == "sync" {
+			if v.ListMode == "FM" {
+				a.connectExitNativeFM()
+				return
+			}
+			if r.pending == "" {
+				r.clearNativeFM = false
+			}
 		}
 		if !v.Connected() {
 			if e.Kind == "JOIN_RESULT" && r.pending == "join" && v.MainPresent && v.ControllerPresent {
@@ -361,7 +393,8 @@ func (a *app) connectEvent(e connect.Event) {
 				r.syncRetryAt = time.Time{}
 			}
 			a.connectLeadObserve(v.Command)
-		} else if r.mode == "sync" && r.pending == "" && v.Command != nil && (!wasConnected || v.Command.Actor == "phone-main") {
+		} else if r.mode == "sync" && r.pending == "" && v.Command != nil && (!wasConnected || v.Command.Actor == "phone-main" ||
+			v.NativeFM() && !a.pl.Loading() && (a.pl.RoomRadio() || a.pl.Current() != nil && a.pl.Current().ID == v.Command.Song)) {
 			a.connectFollow(*v.Command, !wasConnected)
 		} else if !wasConnected && r.mode == "phone" {
 			a.connectNoteLocal()
@@ -448,7 +481,13 @@ func (a *app) connectEvent(e connect.Event) {
 			r.applying = false
 		case "sync-transfer":
 			r.pending, r.status = "", "同步指令已确认"
+			if v.Song != "" && (r.snap.Command == nil || v.ServerSeq >= r.snap.Command.ServerSeq) {
+				r.snap.Command = &v.Playback
+			}
 			a.connectNoteLocal()
+			if r.pending == "" && r.snap.NativeFM() && r.snap.Command != nil {
+				a.connectFollow(*r.snap.Command, true)
+			}
 		case "sync-publish":
 			r.pending, r.status = "", "同步播放 · 本机主控"
 			if v.Song != "" && (r.snap.Command == nil || v.ServerSeq >= r.snap.Command.ServerSeq) {
@@ -489,6 +528,9 @@ func (a *app) connectEvent(e connect.Event) {
 			_ = connectSecrets.Delete(a.connectPreferenceKey())
 		}
 		r.snap, r.lastApplied = connect.Snapshot{}, 0
+		if r.mode == "sync" && a.pl.Playing() {
+			a.pl.ResumeRadioFeed()
+		}
 		if v.Recovering && r.mode == "sync" {
 			a.connectFail("手机房间暂不可用，本机继续播放并等待恢复")
 			a.connectTakeLead()
@@ -532,6 +574,9 @@ func (a *app) connectEvent(e connect.Event) {
 		}
 		a.connectFail("控制进程已退出，可重新连接")
 		r.client, r.snap, r.mode, r.lastApplied, r.code = nil, connect.Snapshot{}, "", 0, nil
+		if a.pl.Playing() {
+			a.pl.ResumeRadioFeed()
+		}
 		r.name = ""
 		a.connectResetLead()
 	}
@@ -553,6 +598,9 @@ func (a *app) connectConnectionLost() {
 	}
 	if r.syncLead {
 		r.syncDirty = true
+	}
+	if r.mode == "sync" && a.pl.Playing() {
+		a.pl.ResumeRadioFeed()
 	}
 }
 
@@ -584,6 +632,23 @@ func connectProgress(p connect.Playback) int64 {
 func (a *app) connectFollow(p connect.Playback, fresh bool) {
 	r := &a.connect
 	radioIndex := a.connectRadioIndex(p.Song)
+	if r.snap.NativeFM() {
+		if r.clearNativeFM {
+			return
+		}
+		if !slices.Contains(r.snap.Queue, p.Song) {
+			return
+		}
+		if a.pl.WaitingForRadio() && !a.pl.RoomRadio() && a.pl.Current() != nil && a.pl.Current().ID == p.Song {
+			// Allow an in-flight local fallback to complete rather than
+			// canceling it while the phone still reports the ended song.
+			return
+		}
+		a.connectUseRoomFM()
+		// The room owns its expanding list. Load its new queue when it
+		// differs, even if the song is already known to the local radio.
+		radioIndex = -1
+	}
 	if radioIndex < 0 && !slices.Contains(r.snap.Queue, p.Song) {
 		return
 	}
@@ -807,7 +872,10 @@ func (a *app) connectApply(tracks []music.Track, p connect.Playback) {
 	cur := a.pl.Current()
 	same := cur != nil && cur.Ref() == tracks[start].Ref()
 	r.applying = true
-	if radioIndex := a.connectRadioIndex(p.Song); radioIndex >= 0 {
+	if r.snap.NativeFM() {
+		a.connectUseRoomFM()
+		a.pl.ShareRoomRadio(tracks, order, playerMode(r.snap.Mode), start, pos, p.Playing)
+	} else if radioIndex := a.connectRadioIndex(p.Song); radioIndex >= 0 {
 		if !same {
 			a.pl.Go(radioIndex, pos, p.Playing)
 		}
@@ -865,6 +933,9 @@ func (a *app) connectTransfer() map[string]any {
 // first rather than having its playback overwritten by the list update.
 func (a *app) connectSyncRadioQueue() {
 	r := &a.connect
+	if r.snap.NativeFM() && a.pl.RoomRadio() {
+		return
+	}
 	if r.mode != "sync" || r.syncLead || !a.connectReady() || a.pl.Loading() || a.pl.WaitingForRadio() || a.pl.Radio() == "" ||
 		time.Now().Before(r.radioRetryAt) || a.pl.Current() == nil || r.snap.Command.Song != a.pl.Current().ID {
 		return
@@ -876,7 +947,7 @@ func (a *app) connectSyncRadioQueue() {
 	mode := v["mode"].(string)
 	matches := slices.Equal(v["queue"].([]string), r.snap.Queue) && mode == r.snap.Mode &&
 		(mode != music.RoomRandom || slices.Equal(v["random"].([]string), r.snap.Random))
-	if matches && r.snap.ControllerVersion > 0 && !r.snap.ControllerVersionPending {
+	if matches && r.snap.ControllerVersion > 0 && !r.snap.ControllerVersionPending && !a.connectWantsNativeFM() {
 		return
 	}
 	v["action"] = "queue"
@@ -916,9 +987,17 @@ func (a *app) connectSwitch(mode string) {
 		r.transferFrom = togetherTold{list: localKey(local), playing: local.Playing}
 		a.connectSend("phone", v)
 	case "sync":
+		localFM := r.mode != "phone" && isPersonalFM(a.pl.Radio()) && a.pl.Playing()
 		a.connectResetLead()
 		r.mode, r.status = "sync", "正在同步手机播放队列…"
 		a.connectSaveMode()
+		if localFM && a.connectWantsNativeFM() {
+			if v := a.connectTransfer(); v != nil {
+				a.connectRememberLocal()
+				a.connectSend("sync-transfer", v)
+				return
+			}
+		}
 		a.connectFollow(*r.snap.Command, true)
 	}
 }
@@ -1136,6 +1215,13 @@ func (a *app) connectNoteLocal() {
 	a.connectRememberLocal()
 	if a.pl.Radio() != "" && l.Song == old.song && localKey(l) != old.list && l.Playing == old.playing &&
 		abs64((l.Position-old.posAt(time.Now())).Milliseconds()) <= 2000 && l.Song == r.snap.Command.Song {
+		if a.pl.RoomRadio() && r.snap.NativeFM() && a.connectWantsNativeFM() {
+			if v := a.connectTransfer(); v != nil {
+				v["action"], v["nativeForceList"] = "queue", true
+				a.connectSend("sync-radio-queue", v)
+			}
+			return
+		}
 		a.connectSyncRadioQueue()
 		return
 	}

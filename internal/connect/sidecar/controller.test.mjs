@@ -38,6 +38,7 @@ export const cloudy = {together:{
   return {id:room};
  },
  async sync() {
+  await fetch("https://music.163.com/eapi/listen/together/sync/playlist/get");
   const result={command,list};
   if(delayedVersions){list={...list,versions:delayedVersions};delayedVersions=undefined;}
   return result;
@@ -76,6 +77,7 @@ export class NeteaseRealtimeTransport {
 `;
 
 const preload = `
+import { existsSync } from "node:fs";
 globalThis.fetch=async (url)=>{
  const u=new URL(url);
  if(u.pathname==="/api/middle/im/token/get"){
@@ -83,6 +85,10 @@ globalThis.fetch=async (url)=>{
  }
  if(u.pathname==="/eapi/listen/together/status/get"){
   return Response.json({data:{roomInfo:{roomId:globalThis.testRoom,chatRoomId:"123"}}});
+ }
+ if(u.pathname==="/eapi/listen/together/sync/playlist/get"){
+  const active=process.env.CLOUDY_TEST_NATIVE_FM&&existsSync(process.env.CLOUDY_TEST_NATIVE_FM);
+  return Response.json({data:{playlist:{listMode:active?"FM":"",listModeParam:active?JSON.stringify({fmRcmdUid:1,listMode:"FM"}):null}}});
  }
  throw new Error("Unexpected fixture request");
 };
@@ -101,7 +107,8 @@ test("the sidecar confirms playback, recovers the same room, and resets when joi
   writeFile(join(nim,"realtimeTransport.js"),transport),
  ]);
  const missing=join(dir,"room-missing");
- const child=spawn(process.execPath,["--import",pathToFileURL(join(dir,"preload.mjs")).href,join(dir,"controller.mjs")],{stdio:["pipe","pipe","inherit"],env:{...process.env,CLOUDY_TEST_ROOM_MISSING:missing}});
+ const nativeFM=join(dir,"native-fm");
+ const child=spawn(process.execPath,["--import",pathToFileURL(join(dir,"preload.mjs")).href,join(dir,"controller.mjs")],{stdio:["pipe","pipe","inherit"],env:{...process.env,CLOUDY_TEST_ROOM_MISSING:missing,CLOUDY_TEST_NATIVE_FM:nativeFM}});
  const closed=once(child,"close");
  t.after(async()=>{child.kill();await closed});
  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
@@ -165,6 +172,16 @@ test("the sidecar confirms playback, recovers the same room, and resets when joi
  assert.equal(lastSnapshot.controllerVersion,3);
  assert.equal(lastSnapshot.controllerVersionPending,false);
  assert.equal(lastSnapshot.command.serverSeq,transferred.serverSeq);
+ // The main account has activated native FM. A playback transfer must
+ // use the existing list even if Cloudy's older local list is shorter.
+ await writeFile(nativeFM,"");
+ send({action:"transfer",id:13,nativeFM:true,queue:["1","2"],random:[],mode:"ORDER_LOOP",song:"2",playing:true,progress:5000});
+ assert.equal((await read("TRANSFERRED")).song,"2");
+ assert.equal(lastSnapshot.listMode,"FM");
+ assert.equal(lastSnapshot.fmOwner,"phone-main");
+ assert.equal(lastSnapshot.controllerVersion,3);
+ assert.deepEqual(lastSnapshot.queue,["1","2","3","4","5","6"]);
+ await unlink(nativeFM);
  await writeFile(missing,"");
  assert.equal((await read("ROOM_ENDED")).recovering,true);
  await unlink(missing);

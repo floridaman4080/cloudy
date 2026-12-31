@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"image/png"
 	"os"
@@ -46,6 +47,77 @@ func connectTestEvent(t *testing.T, a *app, kind string, payload any) {
 		t.Fatal(err)
 	}
 	a.connectEvent(connect.Event{Kind: kind, Data: data})
+}
+
+type nativeFMTestRoom struct {
+	music.Together
+	state music.RoomState
+	snap  music.RoomSnapshot
+	user  string
+	sent  music.RoomList
+}
+
+func (f *nativeFMTestRoom) Status(context.Context) (music.RoomState, error) { return f.state, nil }
+func (f *nativeFMTestRoom) Sync(context.Context, string) (music.RoomSnapshot, error) {
+	return f.snap, nil
+}
+func (f *nativeFMTestRoom) ReplaceFM(_ context.Context, user, room string, list music.RoomList) error {
+	f.user, f.sent = user, list
+	return nil
+}
+
+// The main account owns native FM, preserves the other party's version,
+// and keeps any songs that the room already recommended during fallback.
+func TestConnectNativeFMMainAccountPublication(t *testing.T) {
+	f := &nativeFMTestRoom{state: music.RoomState{Room: &music.Room{ID: "room", Users: []music.User{{ID: "1"}, {ID: "2"}}}}, snap: music.RoomSnapshot{List: &music.RoomList{Display: []string{"1", "2", "3"}, Versions: []music.RoomVersion{{User: "1", Version: 7}, {User: "2", Version: 5}}}}}
+	list := music.RoomList{Display: []string{"1", "2", "4"}, Random: []string{"1", "2", "4"}, Mode: music.RoomOrderLoop}
+	if err := publishNativeFM(t.Context(), f, f, "1", "room", list, true); err != nil {
+		t.Fatal(err)
+	}
+	if f.user != "1" || !slices.Equal(f.sent.Display, []string{"1", "2", "3", "4"}) || !slices.Equal(f.sent.Versions, []music.RoomVersion{{User: "2", Version: 5}, {User: "1", Version: 8}}) {
+		t.Fatalf("native publication used wrong owner, queue or version: %+v", f.sent)
+	}
+}
+
+// When the native room provides an expanded list, Cloudy follows it with
+// radio identity intact and without activating a second recommendation feed.
+func TestConnectNativeFMAdoptsRoomQueue(t *testing.T) {
+	a := newTestApp()
+	tracks := []music.Track{privateSong("1", "一"), privateSong("2", "二"), privateSong("3", "三")}
+	a.pl.Cue(tracks[:2])
+	requests := 0
+	a.pl.AttachRadio(fmRadio(music.FMExplore), func(func([]music.Track)) { requests++ })
+	c := connectTestRoom(a)
+	a.connect.mode = "sync"
+	a.connect.snap.ListMode, a.connect.snap.FMOwner = "FM", "phone-main"
+	a.connect.snap.Command.Playing = false
+	a.connectUseRoomFM()
+	a.connectApply(tracks, *a.connect.snap.Command)
+	if !a.pl.RoomRadio() || a.pl.Radio() != fmRadio(music.FMExplore) || len(a.pl.Queue()) != 3 || requests != 1 {
+		t.Fatalf("native FM was replaced or fetched again: %q %d %d", a.pl.Radio(), len(a.pl.Queue()), requests)
+	}
+	a.connectSyncRadioQueue()
+	if len(c.calls) != 0 {
+		t.Fatalf("room's own recommendation list was written back: %v", c.calls)
+	}
+	a.connectSendNativeFM("sync-transfer", a.connectTransfer())
+	if len(c.calls) != 1 || c.calls[0]["nativeFM"] != true {
+		t.Fatalf("playback would overwrite native mode: %v", c.calls)
+	}
+}
+
+// Exiting FM explicitly must clear the room mode even before the next song.
+func TestConnectNativeFMExplicitExitClearsRoom(t *testing.T) {
+	a := newTestApp()
+	a.pl.Cue([]music.Track{privateSong("1", "一"), privateSong("2", "二"), privateSong("3", "三")})
+	c := connectTestRoom(a)
+	a.connect.mode = "sync"
+	a.connect.snap.ListMode, a.connect.snap.FMOwner = "FM", "phone-main"
+	a.pl.UseRoomRadio(fmRadio(music.FMExplore), func(func([]music.Track)) {})
+	a.exitRadio()
+	if a.pl.Radio() != "" || len(c.calls) != 1 || c.calls[0]["clearFM"] != true || !a.connect.clearNativeFM {
+		t.Fatalf("FM exit did not clear the room: %q %v", a.pl.Radio(), c.calls)
+	}
 }
 
 // Opening the phone's player can report an older finite list. Moving through

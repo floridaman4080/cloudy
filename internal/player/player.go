@@ -98,6 +98,7 @@ type Player struct {
 	radio       string
 	beforeRadio *radioReturn
 	feed        func(got func([]music.Track))
+	roomRadio   bool // recommendations are supplied by the native room
 	radioGen    int  // counts radios, to drop what an old one gives
 	choice      int  // counts what the listener chose to play (Choice)
 	feeding     bool // the feed is asked
@@ -523,10 +524,42 @@ func (p *Player) endRadio() {
 	p.beforeRadio = nil
 	p.radioGen++
 	p.radio, p.feed, p.feeding, p.awaiting = "", nil, false, false
+	p.roomRadio = false
 }
 
 // Radio returns the name of the radio playing, or "".
 func (p *Player) Radio() string { return p.radio }
+
+// UseRoomRadio preserves the radio identity and current decoder but cancels
+// any local recommendation request. The room now supplies its own queue.
+func (p *Player) UseRoomRadio(name string, feed func(got func([]music.Track))) {
+	if p.roomRadio && p.radio == name {
+		return
+	}
+	p.radioGen++
+	p.beforeRadio = nil
+	p.radio, p.feed, p.feeding, p.roomRadio = name, feed, false, true
+}
+
+func (p *Player) RoomRadio() bool { return p.roomRadio }
+
+// ResumeRadioFeed allows offline playback to continue when the room is
+// unavailable or has not produced the next recommendation in time.
+func (p *Player) ResumeRadioFeed() {
+	if p.roomRadio {
+		p.roomRadio = false
+		p.radioGen++
+		p.feeding = false
+		p.refill()
+	}
+}
+
+// EndRoomRadio keeps the received queue intact when the phone leaves FM.
+func (p *Player) EndRoomRadio() {
+	if p.roomRadio {
+		p.endRadio()
+	}
+}
 
 // WaitingForRadio reports whether the next song is waiting on the live feed.
 func (p *Player) WaitingForRadio() bool { return p.awaiting }
@@ -541,7 +574,7 @@ func (p *Player) Choice() int { return p.choice }
 
 // refill asks the radio for more once the queue is near its end.
 func (p *Player) refill() {
-	if p.feed == nil || p.feeding || p.at < len(p.order)-2 {
+	if p.feed == nil || p.roomRadio || p.feeding || p.at < len(p.order)-2 {
 		return
 	}
 	p.feeding = true
@@ -573,6 +606,9 @@ func (p *Player) refill() {
 // awaitFeed waits at the end of a radio's queue for what its feed gives.
 func (p *Player) awaitFeed() {
 	p.awaiting = true
+	// A user advancing after the last received song need not wait forever
+	// for the phone or service. Re-enable the local recommendation fallback.
+	p.ResumeRadioFeed()
 	p.refill()
 }
 

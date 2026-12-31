@@ -1,14 +1,19 @@
 package plugin
 
 import (
+	"crypto/aes"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nya-owo/cloudy/internal/music"
 )
 
 // Exercise the bridge in the same JS engine as playback. A blocking option
@@ -106,6 +111,52 @@ func TestTrialSongRequests(t *testing.T) {
 			body = `{"code":200,"data":[{"id":42},{"id":83}]}`
 		case "/eapi/v3/song/detail":
 			body = `{"code":200,"songs":[{"id":83,"name":"第三首","dt":180000,"ar":[],"al":{"id":12,"name":"album"}}]}`
+		case "/eapi/listen/together/sync/list/command/report":
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			form, err := url.ParseQuery(string(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ciphertext, err := hex.DecodeString(form.Get("params"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cipher, err := aes.NewCipher([]byte("e82ckenh8dichen8"))
+			if err != nil || len(ciphertext)%aes.BlockSize != 0 {
+				t.Fatal("invalid encrypted request", err)
+			}
+			for i := 0; i < len(ciphertext); i += aes.BlockSize {
+				cipher.Decrypt(ciphertext[i:i+aes.BlockSize], ciphertext[i:i+aes.BlockSize])
+			}
+			parts := strings.Split(string(ciphertext), "-36cd479b6b5-")
+			if len(parts) != 3 {
+				t.Fatal("invalid room request")
+			}
+			var outer struct {
+				RoomID   string `json:"roomId"`
+				Playlist string `json:"playlistParam"`
+			}
+			var list struct {
+				ListMode      string
+				ListModeParam string
+				Version       []struct {
+					UserID  int64
+					Version int64
+				}
+			}
+			var mode struct {
+				FMRcmdUID int64 `json:"fmRcmdUid"`
+				Init      bool
+				ListMode  string
+			}
+			if json.Unmarshal([]byte(parts[1]), &outer) != nil || json.Unmarshal([]byte(outer.Playlist), &list) != nil || json.Unmarshal([]byte(list.ListModeParam), &mode) != nil ||
+				outer.RoomID != "room" || list.ListMode != "FM" || mode.FMRcmdUID != 7 || !mode.Init || mode.ListMode != "FM" || len(list.Version) != 1 || list.Version[0].UserID != 7 || list.Version[0].Version != 2 {
+				t.Fatalf("native FM parameters were not encoded correctly: %+v, %+v", list, mode)
+			}
+			body = `{"code":200,"data":{"success":true}}`
 		default:
 			t.Errorf("unexpected route %q", r.URL.Path)
 			body = `{"code":400}`
@@ -123,7 +174,14 @@ func TestTrialSongRequests(t *testing.T) {
 	if err != nil || len(songs) != 1 || songs[0].ID != "83" || songs[0].Source != "netease" {
 		t.Fatal(songs, err)
 	}
-	if !slices.Equal(calls, []string{"/eapi/common/resource/dislike/reason", "/eapi/common/feed/resource/dislike", "/eapi/v1/radio/get", "/eapi/v3/song/detail"}) {
+	native := p.Ext().NativeFMRoom
+	if native == nil {
+		t.Fatal("native FM adapter not loaded")
+	}
+	if err := native.ReplaceFM(t.Context(), "7", "room", music.RoomList{Display: []string{"42", "83"}, Mode: music.RoomOrderLoop, Versions: []music.RoomVersion{{User: "7", Version: 2}}}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(calls, []string{"/eapi/common/resource/dislike/reason", "/eapi/common/feed/resource/dislike", "/eapi/v1/radio/get", "/eapi/v3/song/detail", "/eapi/listen/together/sync/list/command/report"}) {
 		t.Fatal(calls)
 	}
 }

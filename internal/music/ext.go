@@ -34,7 +34,8 @@ type Ext struct {
 	Messages   Messages
 	Together   Together
 
-	SongActions SongActions
+	SongActions  SongActions
+	NativeFMRoom NativeFMRoom
 
 	// ScrobbleEndOnly skips Start and reports only plays that ended or reached 30 seconds.
 	ScrobbleEndOnly bool
@@ -719,6 +720,12 @@ type RoomList struct {
 	Random   []string      `json:"random"`
 	Mode     string        `json:"mode"`
 	Versions []RoomVersion `json:"versions"`
+}
+
+// NativeFMRoom is the verified NetEase FM room extension. The authenticated
+// account which replaces the list becomes the room's recommendation owner.
+type NativeFMRoom interface {
+	ReplaceFM(ctx context.Context, user, room string, list RoomList) error
 }
 
 // A room list's play modes.

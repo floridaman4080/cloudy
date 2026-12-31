@@ -109,6 +109,9 @@ func (a *app) radioFeed(name string) func(got func([]music.Track)) {
 			}
 		case strings.HasPrefix(name, "fm:"):
 			mode := strings.TrimPrefix(name, "fm:")
+			if name == roomFMRadio {
+				mode = music.FMDefault
+			}
 			fetch = func() ([]music.Track, error) { return personalFM(mode) }
 		case isRoam(name):
 			label := strings.TrimPrefix(name, stylePrefix)
@@ -148,6 +151,7 @@ func (a *app) radioFeed(name string) func(got func([]music.Track)) {
 
 // playFM plays the personal FM in the mode chosen, or goes on playing it.
 func (a *app) playFM() {
+	a.connect.clearNativeFM = false
 	name := fmRadio(fmModes[a.fmMode].mode)
 	if a.pl.Radio() == name {
 		if !a.pl.Playing() {
@@ -218,6 +222,9 @@ func (a *app) exitRadio() {
 		return
 	}
 	a.pl.EndRadio()
+	if isPersonalFM(name) && (a.connect.snap.ListMode == "FM" || a.connect.pending == "native-fm") {
+		a.connectExitNativeFM()
+	}
 	label := radioLabel(name)
 	switch {
 	case isRoam(name):
