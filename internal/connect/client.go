@@ -33,6 +33,7 @@ type Playback struct {
 }
 
 type Snapshot struct {
+	RoomID            string    `json:"roomId"`
 	Status            string    `json:"status"`
 	RoomPresent       bool      `json:"roomPresent"`
 	MemberCount       int       `json:"memberCount"`

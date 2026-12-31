@@ -135,11 +135,16 @@ async function retryNim(){
 }
 function roomSummary(s){
  const users=s.room?.users??[];
- return {status:s.status,roomPresent:!!s.room?.id,memberCount:users.length,mainPresent:users.some(u=>String(u.id)===mainId),controllerPresent:users.some(u=>String(u.id)===controller)};
+ return {status:s.status,roomId:s.room?.id??"",roomPresent:!!s.room?.id,memberCount:users.length,mainPresent:users.some(u=>String(u.id)===mainId),controllerPresent:users.some(u=>String(u.id)===controller)};
 }
 function summarize(value){
  const c=value.command;
- const anchor=serverOffset!==null && c?.serverSeq>0 ? Math.min(observedAt,c.serverSeq+serverOffset) : observedAt;
+ // On a cold start, the latest command can be minutes old. Its server
+ // sequence is the command time, just as in ordinary Together. Use the
+ // local clock until a realtime event or heartbeat measures the offset.
+ const commandAge=observedAt-(c?.serverSeq??0);
+ const anchor=serverOffset!==null && c?.serverSeq>0 ? Math.min(observedAt,c.serverSeq+serverOffset) :
+  c?.playing&&commandAge>=0&&commandAge<600000 ? c.serverSeq : observedAt;
  return {command:c?{song:c.song,former:c.former,playing:c.playing,progress:c.progress,type:c.type,actor:actor(c.user),clientSeq:c.clientSeq,serverSeq:c.serverSeq,observedAt:anchor}:null,queue:value.list?.display??[],random:value.list?.random??[],mode:value.list?.mode??""};
 }
 async function detachRoom(recover=false){
@@ -244,14 +249,23 @@ async function login(input){
  if(!/^\d+$/.test(mainId))throw new Error("请先登录网易云主账号");
  qrMade=false;scanned=false;
  let account=null;
- if(input.session){secrets.set("cookies",input.session);try{account=await plugin.account()}catch{secrets.clear()}}
+ if(input.session){
+  secrets.set("cookies",input.session);
+  try{account=await plugin.account()}catch(err){secrets.clear();if(input.restoreOnly)throw err}
+ }
+ if(!account&&input.restoreOnly)throw new Error("小号登录已失效，请重新连接小号");
  if(!account)account=await plugin.signIn();
  const id=String(account?.id??"");
  if(!/^\d+$/.test(id)||id===mainId){secrets.clear();state.clear();throw new Error("请使用不同于主账号的小号")}
  controller=id;
  out("CONTROLLER_SIGNED_IN",{name:account.name??"",session:secrets.get("cookies")??""});
  const status=await together.status({});
- if(status.room?.id&&status.room.users?.some(u=>String(u.id)===mainId))await attachRoom(status.room.id);
+ const summary=roomSummary(status);
+ if(summary.roomPresent&&summary.mainPresent&&summary.controllerPresent&&(!input.expectedRoom||summary.roomId===input.expectedRoom)){
+  await attachRoom(summary.roomId);
+ }else{
+  out("ROOM_NOT_FOUND");
+ }
 }
 async function transfer(input){
  await observe(false);

@@ -57,14 +57,68 @@ type connectState struct {
 	endWait                                 *connectEndWait
 	choice                                  int
 	transferFrom                            togetherTold
+	restoring                               bool
+	restoreRoom                             *together.Room
 }
 
 var connectSecrets plugin.Secrets = pluginSecrets{systemSecrets{}}
 var connectAvailable = connect.Available
+var startConnectClient = func(deliver func(connect.Event)) (connectClient, error) { return connect.Start(deliver) }
 
 func (a *app) connectKey() string { return "cloudy/connect/controller/" + a.connect.main }
 
+type connectPreference struct {
+	Room string
+	Mode string
+}
+
+func (a *app) connectPreferenceKey() string { return "cloudy/connect/playback/" + a.connect.main }
+
+func (a *app) connectSaveMode() {
+	r := &a.connect
+	if isolatedProfile || r.main == "" || r.snap.RoomID == "" {
+		return
+	}
+	b, _ := json.Marshal(connectPreference{Room: r.snap.RoomID, Mode: r.mode})
+	_ = connectSecrets.Set(a.connectPreferenceKey(), b)
+}
+
+func (a *app) connectRestoreMode(room string) string {
+	var p connectPreference
+	b, err := connectSecrets.Get(a.connectPreferenceKey())
+	if errors.Is(err, plugin.ErrSecretNotFound) {
+		// Earlier builds kept the binding but no playback preference.
+		return "sync"
+	}
+	if err == nil && json.Unmarshal(b, &p) == nil && p.Room == room && slices.Contains(connectModes[:], p.Mode) {
+		return p.Mode
+	}
+	return ""
+}
+
+// Ask the saved controller which room it belongs to before the ordinary
+// Together session can start polling and writing as the main account.
+func (a *app) connectRestore(room *together.Room) bool {
+	if isolatedProfile || !connectAvailable() || a.profile == nil || accountSource() != music.NetEase {
+		return false
+	}
+	r := &a.connect
+	r.main = a.profile.ID
+	session, err := connectSecrets.Get(a.connectKey())
+	if err != nil || len(session) == 0 {
+		return false
+	}
+	r.restoring, r.restoreRoom = true, room
+	a.together.busy = "restore"
+	a.connectStartWithSession(session, true)
+	return true
+}
+
 func (a *app) connectStart() {
+	a.connectStartWithSession(nil, false)
+}
+
+func (a *app) connectStartWithSession(session []byte, automatic bool) {
 	r := &a.connect
 	switch {
 	case r.client != nil:
@@ -75,11 +129,13 @@ func (a *app) connectStart() {
 		r.status = "请先登录网易云主账号"
 	case a.inTogether():
 		r.status = "请先退出普通一起听"
+	case a.together.busy == "restore" && !r.restoring:
+		r.status = "正在检查现有一起听房间…"
 	default:
 		r.main = a.profile.ID
 		r.gen++
 		gen := r.gen
-		c, err := connect.Start(func(e connect.Event) {
+		c, err := startConnectClient(func(e connect.Event) {
 			a.post(func() {
 				if a.connect.gen == gen {
 					a.connectEvent(e)
@@ -92,11 +148,51 @@ func (a *app) connectStart() {
 		}
 		r.client = c
 		r.status = "正在连接小号…"
-		var session []byte
-		if !isolatedProfile {
+		if session == nil && !isolatedProfile {
 			session, _ = connectSecrets.Get(a.connectKey())
 		}
-		a.connectSend("login", map[string]any{"action": "login", "mainId": r.main, "session": string(session)})
+		input := map[string]any{"action": "login", "mainId": r.main, "session": string(session), "restoreOnly": automatic}
+		if r.restoring {
+			r.status = "正在恢复跨设备连接…"
+			if r.restoreRoom != nil {
+				input["expectedRoom"] = r.restoreRoom.ID
+			}
+		}
+		if !a.connectSend("login", input) && r.restoring {
+			a.connectRestoreFailed(r.status)
+		}
+	}
+}
+
+func (a *app) connectFinishRestore(found bool) {
+	r := &a.connect
+	room := r.restoreRoom
+	r.restoring, r.restoreRoom = false, nil
+	a.together.busy = ""
+	if found {
+		// The ordinary session has only read the room. Discard that local
+		// attachment without ending the room on NetEase's servers.
+		a.together.s = newTogetherSession(r.main)
+	} else if room != nil {
+		a.togetherEnter(*room, true)
+	}
+}
+
+func (a *app) connectCancelLogin() {
+	if a.connect.restoring {
+		a.connectFinishRestore(false)
+	}
+	a.connectStop()
+}
+
+func (a *app) connectRestoreFailed(message string) {
+	r := &a.connect
+	c := r.client
+	r.gen++
+	r.client, r.code, r.name, r.pending = nil, nil, "", ""
+	r.status = message
+	if c != nil {
+		go c.Close()
 	}
 }
 
@@ -116,8 +212,9 @@ func (a *app) connectForget() {
 			a.connect.status = "无法删除本机保存的小号凭据"
 			return
 		}
+		_ = connectSecrets.Delete(a.connectPreferenceKey())
 	}
-	a.connectStop()
+	a.connectCancelLogin()
 	a.connect.status = "已解除小号绑定"
 }
 
@@ -190,10 +287,18 @@ func (a *app) connectEvent(e connect.Event) {
 			r.name = "控制账号"
 		}
 		r.status = "小号已绑定"
+		if r.restoring {
+			r.pending, r.status = "restore", "正在查找已有手机房间…"
+		}
 		if v.Session != "" && !isolatedProfile {
 			if err := connectSecrets.Set(a.connectKey(), []byte(v.Session)); err != nil {
 				r.status = "小号已登录，下次需重新扫码"
 			}
+		}
+	case "ROOM_NOT_FOUND":
+		if r.restoring {
+			r.pending, r.status = "", "小号已绑定，等待手机房间"
+			a.connectFinishRestore(false)
 		}
 	case "NIM_CONNECTING":
 		if r.pending == "" || r.pending == "join" {
@@ -209,12 +314,25 @@ func (a *app) connectEvent(e connect.Event) {
 		if json.Unmarshal(e.Data, &v) != nil || !v.RoomPresent {
 			return
 		}
+		if r.restoring {
+			if !v.MainPresent || !v.ControllerPresent || v.RoomID == "" ||
+				(r.restoreRoom != nil && r.restoreRoom.ID != v.RoomID) {
+				a.connectCancelLogin()
+				return
+			}
+			r.mode = a.connectRestoreMode(v.RoomID)
+			r.pending, r.status = "", "正在恢复实时连接…"
+			a.connectFinishRestore(true)
+		}
 		wasConnected := r.snap.Connected()
 		wasMainPresent := r.snap.MainPresent
 		if old := r.snap.Command; old != nil && (v.Command == nil || v.Command.ServerSeq <= old.ServerSeq) {
 			v.Command = old
 		}
 		r.snap = v
+		if e.Kind == "JOIN_RESULT" {
+			a.connectSaveMode()
+		}
 		if !v.Connected() {
 			if e.Kind == "JOIN_RESULT" && r.pending == "join" && v.MainPresent && v.ControllerPresent {
 				r.pending, r.status = "", "正在连接实时消息…"
@@ -277,6 +395,7 @@ func (a *app) connectEvent(e connect.Event) {
 			}
 			r.handoff = nil
 			r.pending, r.mode, r.status = "", "local", "已切换到本机"
+			a.connectSaveMode()
 			a.connectResetLead()
 			r.applying = true
 			a.pl.SetPlayingAt(time.Duration(max(0, v.Progress))*time.Millisecond, true)
@@ -285,6 +404,7 @@ func (a *app) connectEvent(e connect.Event) {
 		} else if r.pending == "command" || r.pending == "takeover" {
 			if r.pending == "takeover" {
 				r.mode = "local"
+				a.connectSaveMode()
 				a.connectResetLead()
 			}
 			r.pending, r.status = "", "实时指令已确认"
@@ -314,6 +434,7 @@ func (a *app) connectEvent(e connect.Event) {
 				return
 			}
 			r.pending, r.mode, r.status = "", "phone", "手机播放指令已确认"
+			a.connectSaveMode()
 			a.connectResetLead()
 			r.applying = true
 			a.pl.SetPlaying(false)
@@ -333,6 +454,13 @@ func (a *app) connectEvent(e connect.Event) {
 	case "ROOM_ENDED":
 		var v struct{ Recovering bool }
 		_ = json.Unmarshal(e.Data, &v)
+		if r.restoring {
+			a.connectRestoreFailed("手机房间暂不可用，请重新连接小号")
+			return
+		}
+		if !v.Recovering && r.main != "" && !isolatedProfile {
+			_ = connectSecrets.Delete(a.connectPreferenceKey())
+		}
 		r.snap, r.lastApplied = connect.Snapshot{}, 0
 		if v.Recovering && r.mode == "sync" {
 			a.connectFail("手机房间暂不可用，本机继续播放并等待恢复")
@@ -351,6 +479,10 @@ func (a *app) connectEvent(e connect.Event) {
 			Message string
 		}
 		if json.Unmarshal(e.Data, &v) == nil && (e.Kind == "PROBE_ERROR" || (v.ID == r.request && r.pending != "")) {
+			if r.restoring {
+				a.connectRestoreFailed(v.Message)
+				return
+			}
 			publishing := r.pending == "sync-publish"
 			a.connectFail(v.Message)
 			r.code = nil
@@ -363,6 +495,10 @@ func (a *app) connectEvent(e connect.Event) {
 	case "POLL_ERROR":
 		a.connectInterrupted()
 	case "EXIT":
+		if r.restoring {
+			a.connectRestoreFailed("控制进程已退出，请重新连接小号")
+			return
+		}
 		a.connectFail("控制进程已退出，可重新连接")
 		r.client, r.snap, r.mode, r.lastApplied, r.code = nil, connect.Snapshot{}, "", 0, nil
 		r.name = ""
@@ -559,6 +695,7 @@ func (a *app) connectLocalReady() {
 	if !r.snap.Command.Playing {
 		r.handoff = nil
 		r.pending, r.mode, r.status = "", "local", "已接续到本机（暂停）"
+		a.connectSaveMode()
 		a.connectResetLead()
 		return
 	}
@@ -660,6 +797,7 @@ func (a *app) connectSwitch(mode string) {
 	case "sync":
 		a.connectResetLead()
 		r.mode, r.status = "sync", "正在同步手机播放队列…"
+		a.connectSaveMode()
 		a.connectFollow(*r.snap.Command, true)
 	}
 }
@@ -845,6 +983,7 @@ func (a *app) connectNoteLocal() {
 			cur := a.pl.Current()
 			if cur == nil || cur.ID != target || a.pl.Err() != "" {
 				r.mode, r.status = "local", "本机无法播放手机曲目，已停止同步"
+				a.connectSaveMode()
 			}
 			a.connectRememberLocal()
 			return
@@ -869,6 +1008,7 @@ func (a *app) connectNoteLocal() {
 			a.connectSend("sync-transfer", v)
 		} else {
 			r.mode, r.status = "local", "当前队列无法同步，已回到本机播放"
+			a.connectSaveMode()
 		}
 		return
 	}

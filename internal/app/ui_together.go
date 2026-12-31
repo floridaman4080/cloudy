@@ -99,6 +99,8 @@ func (a *app) togetherStartView(ink paneInk) {
 		})
 		by(func() string { return t.busy }, func(busy string) {
 			switch busy {
+			case "restore":
+				togetherBusy(ink, "正在检查已有房间…")
 			case "create":
 				togetherBusy(ink, "正在建房间…")
 			case "join":

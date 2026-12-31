@@ -10,7 +10,14 @@ import { pathToFileURL } from "node:url";
 
 const plugin = `
 import { existsSync } from "node:fs";
-let active, command;
+let active=process.env.CLOUDY_TEST_EXISTING_ROOM, command;
+if(active){
+ globalThis.testRoom=active;
+ command={song:"1",playing:true,progress:10000,type:"PLAY",user:"1",serverSeq:Date.now()-5000};
+}
+export async function account() {
+ return host.secrets.get("cookies")==='synthetic-session'?{id:"2",name:"Controller"}:null;
+}
 export async function signIn() {
  host.secrets.set("cookies", '{"MUSIC_U":"synthetic"}');
  return {id:"2",name:"Controller"};
@@ -129,4 +136,45 @@ test("the sidecar confirms playback, recovers the same room, and resets when joi
  send({action:"stop"});
  await read("STOPPED");
  assert.equal((await closed)[0],0);
+});
+
+test("saved login discovers an existing room and rejects a different room without accepting an invitation", {timeout: 10000}, async t=>{
+ const dir=await mkdtemp(join(tmpdir(),"cloudy-connect-restart-"));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const nim=join(dir,"nim-runtime");
+ await mkdir(nim);
+ await Promise.all([
+  copyFile(new URL("./controller.mjs",import.meta.url),join(dir,"controller.mjs")),
+  writeFile(join(dir,"package.json"),'{"type":"module"}'),
+  writeFile(join(dir,"index.js"),plugin),
+  writeFile(join(dir,"preload.mjs"),preload),
+  writeFile(join(nim,"realtimeTransport.js"),transport),
+ ]);
+ for(const [expected,session,kind] of [["persisted","synthetic-session","JOIN_RESULT"],["ordinary","synthetic-session","ROOM_NOT_FOUND"],["persisted","expired","ACTION_ERROR"]]){
+  const child=spawn(process.execPath,["--import",pathToFileURL(join(dir,"preload.mjs")).href,join(dir,"controller.mjs")],{stdio:["pipe","pipe","inherit"],env:{...process.env,CLOUDY_TEST_EXISTING_ROOM:"persisted",CLOUDY_TEST_ROOM_MISSING:join(dir,"missing")}});
+  const closed=once(child,"close");
+  t.after(async()=>{child.kill();await closed});
+  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
+  child.stdin.write(JSON.stringify({action:"login",id:1,mainId:"1",expectedRoom:expected,session,restoreOnly:true})+"\n");
+  for(;;){
+   const {value,done}=await lines.next();
+   assert.equal(done,false);
+   const match=/^PROBE (\S+) (.+)$/.exec(value);
+   if(!match)continue;
+   const [,event,data]=match;
+   assert.notEqual(event,"QR");
+   assert.notEqual(event,"ROOM_CHECK");
+   if(event===kind){
+    if(kind==="JOIN_RESULT"){
+     assert.equal(JSON.parse(data).roomId,"persisted");
+     assert.equal(JSON.parse(data).command.progress,10000);
+     assert.ok(Date.now()-JSON.parse(data).command.observedAt>=4500);
+    }
+    break;
+   }
+   assert.notEqual(event,"ACTION_ERROR");
+  }
+  child.stdin.end(JSON.stringify({action:"stop"})+"\n");
+  assert.equal((await closed)[0],0);
+ }
 });

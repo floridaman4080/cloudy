@@ -46,14 +46,14 @@ func (a *app) connectDialog() {
 							return "等待手机播放"
 						}
 						return "已连接 · " + clock(time.Duration(connectProgress(*r.snap.Command))*time.Millisecond)
-					case r.snap.RoomPresent:
+					case r.snap.RoomPresent || r.restoring && r.pending != "":
 						return "连接中"
 					default:
 						return "未连接"
 					}
 				}, func() bool { return r.snap.Connected() && (r.mode == "phone" || r.mode == "sync") })
 
-				when(func() bool { return r.name == "" }, func() {
+				when(func() bool { return r.name == "" || r.restoring }, func() {
 					a.connectLoginPanel(ink)
 				}, func() {
 					when(func() bool { return r.snap.RoomPresent }, func() {
@@ -93,21 +93,40 @@ func connectDevice(ink paneInk, icon *ui.SVG, name string, status func() string,
 
 func (a *app) connectLoginPanel(ink paneInk) {
 	r := &a.connect
-	when(func() bool { return r.pending == "login" }, func() {
+	when(func() bool { return r.pending == "login" || r.pending == "restore" }, func() {
 		by(func() *qr.Code { return r.code }, func(code *qr.Code) {
 			if code != nil {
 				ui.Box().Style(square(180), s.Background(white), s.Radius(14), s.AlignSelf(s.Center)).
 					Draw(func(p *ui.Painter, box ui.Rect) { drawQR(p, box, code, 12) })
 			}
 		})
-		softPill(iconX, "取消登录", ink.text).Label("取消登录").OnClick(a.connectStop)
+		label := now(func() string {
+			if r.restoring {
+				return "取消恢复"
+			}
+			return "取消登录"
+		})
+		softPill(iconX, label, ink.text).Label(label).OnClick(a.connectCancelLogin)
 	}, func() {
-		ui.Text("绑定一个独立的网易云小号，用它连接手机主账号的一起听房间。").Style(s.FontSize(12.5), s.TextColor(ink.muted), s.LineHeight(1.4))
-		primaryButton("连接小号", iconPhone).OnClick(func() {
+		ui.Text(now(func() string {
+			if r.restoring {
+				return "重新连接小号后会自动查找已有房间。"
+			}
+			return "绑定一个独立的网易云小号，用它连接手机主账号的一起听房间。"
+		})).Style(s.FontSize(12.5), s.TextColor(ink.muted), s.LineHeight(1.4))
+		primaryButton(now(func() string {
+			if r.restoring {
+				return "重新连接小号"
+			}
+			return "连接小号"
+		}), iconPhone).OnClick(func() {
 			if r.client != nil {
 				a.connectStop()
 			}
 			a.connectStart()
+		})
+		when(func() bool { return r.restoring }, func() {
+			softPill(iconX, "取消恢复", ink.text).Label("取消恢复").OnClick(a.connectCancelLogin)
 		})
 	})
 }

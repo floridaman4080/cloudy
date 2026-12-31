@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/nya-owo/cloudy/internal/connect"
 	"github.com/nya-owo/cloudy/internal/music"
+	"github.com/nya-owo/cloudy/internal/together"
 )
 
 type testConnectClient struct {
@@ -42,6 +43,103 @@ func connectTestEvent(t *testing.T, a *app, kind string, payload any) {
 		t.Fatal(err)
 	}
 	a.connectEvent(connect.Event{Kind: kind, Data: data})
+}
+
+// Restarting Cloudy must recognise the same room as a cross-device room,
+// without starting the main account's ordinary Together polling loop.
+func TestConnectRestartRestoresBoundRoom(t *testing.T) {
+	for _, mode := range []string{"legacy", "sync", "phone", "local", ""} {
+		t.Run(mode, func(t *testing.T) {
+			a := newTestApp()
+			a.profile = &music.Account{ID: "1"}
+			a.pl.Cue([]music.Track{privateSong("1", "一"), privateSong("2", "二")})
+			a.pl.Share(a.pl.Queue(), nil, playerMode(music.RoomOrderLoop), 0, 0, false)
+			a.pl.Changed = a.connectNoteLocal
+			secrets := &memorySecrets{}
+			client := &testConnectClient{closed: make(chan struct{})}
+			oldSecrets, oldAvailable, oldStart := connectSecrets, connectAvailable, startConnectClient
+			connectSecrets, connectAvailable = secrets, func() bool { return true }
+			startConnectClient = func(func(connect.Event)) (connectClient, error) { return client, nil }
+			t.Cleanup(func() { connectSecrets, connectAvailable, startConnectClient = oldSecrets, oldAvailable, oldStart })
+			a.connect.main = "1"
+			_ = secrets.Set(a.connectKey(), []byte("synthetic"))
+			if mode != "legacy" {
+				b, _ := json.Marshal(connectPreference{Room: "same", Mode: mode})
+				_ = secrets.Set(a.connectPreferenceKey(), b)
+			}
+			room := together.Room{ID: "same", Members: []music.User{{ID: "1"}, {ID: "2"}}, Connected: true}
+			if !a.connectRestore(&room) || a.inTogether() || len(client.calls) != 1 || client.calls[0]["restoreOnly"] != true || client.calls[0]["expectedRoom"] != "same" {
+				t.Fatalf("startup did not restore the saved binding: %+v, calls %v", a.connect, client.calls)
+			}
+			connectTestEvent(t, a, "CONTROLLER_SIGNED_IN", map[string]any{"name": "controller", "session": "synthetic"})
+			snap := connect.Snapshot{RoomID: "same", Status: "CONNECTED", RoomPresent: true, MainPresent: true, ControllerPresent: true, Queue: []string{"1", "2"}, Mode: music.RoomOrderLoop, Command: &connect.Playback{Song: "1", Actor: "phone-main", Progress: 10000, ServerSeq: 2}}
+			connectTestEvent(t, a, "JOIN_RESULT", snap)
+			snap.NIMConnected = true
+			connectTestEvent(t, a, "HTTP_OBSERVED", snap)
+			want := mode
+			if mode == "legacy" {
+				want = "sync"
+			}
+			if a.inTogether() || a.together.stop != nil || !a.connectReady() || a.connect.mode != want || a.connect.restoring || len(client.calls) != 1 {
+				t.Fatalf("wrong mode or room after restart: %+v, calls %v", a.connect, client.calls)
+			}
+			if want == "sync" {
+				connectTestEvent(t, a, "NIM_EVENT", map[string]any{"song": "1", "type": "PROGRESS", "playing": "PAUSE", "actor": "phone-main", "serverSeq": 3, "progress": 23000})
+				if a.connect.lastApplied != 3 || a.pl.Position() != 23*time.Second || len(client.calls) != 1 {
+					t.Fatalf("phone seek did not reach the restored local player: %v, calls %v", a.pl.Position(), client.calls)
+				}
+				a.pl.Hold(30 * time.Second)
+				a.connectNoteLocal()
+				if len(client.calls) != 2 || client.calls[1]["action"] != "play" {
+					t.Fatalf("local play did not reach the controller: %v", client.calls)
+				}
+				connectTestEvent(t, a, "CONFIRMED", map[string]any{"id": a.connect.request})
+				a.pl.Hold(38 * time.Second)
+				a.connectNoteLocal()
+				if len(client.calls) != 3 || client.calls[2]["action"] != "seek" {
+					t.Fatalf("local seek did not reach the controller: %v", client.calls)
+				}
+			}
+		})
+	}
+}
+
+// A room with a different partner must continue through ordinary Together.
+func TestConnectRestartKeepsOrdinaryRoom(t *testing.T) {
+	a := newTestApp()
+	a.profile = &music.Account{ID: "1"}
+	client := &testConnectClient{closed: make(chan struct{})}
+	a.together.s = together.New(nil, "1", time.Now)
+	room := together.Room{ID: "ordinary", Members: []music.User{{ID: "1"}, {ID: "3"}}, Connected: true}
+	a.connect = connectState{client: client, main: "1", restoring: true, restoreRoom: &room, pending: "restore"}
+	a.together.busy = "restore"
+	connectTestEvent(t, a, "ROOM_NOT_FOUND", nil)
+	defer a.togetherStop()
+	if !a.inTogether() || a.together.room.ID != "ordinary" || a.connect.client != nil || a.together.busy != "" {
+		t.Fatalf("ordinary room did not resume: %+v, %+v", a.together, a.connect)
+	}
+}
+
+// A failed saved login retains the room so retrying does not ask for a link.
+func TestConnectRestartRetryKeepsRoom(t *testing.T) {
+	a := newTestApp()
+	a.profile = &music.Account{ID: "1"}
+	client := &testConnectClient{closed: make(chan struct{})}
+	oldSecrets, oldAvailable, oldStart := connectSecrets, connectAvailable, startConnectClient
+	connectSecrets, connectAvailable = &memorySecrets{}, func() bool { return true }
+	startConnectClient = func(func(connect.Event)) (connectClient, error) { return client, nil }
+	t.Cleanup(func() { connectSecrets, connectAvailable, startConnectClient = oldSecrets, oldAvailable, oldStart })
+	room := together.Room{ID: "persisted"}
+	a.connect = connectState{client: &testConnectClient{closed: make(chan struct{})}, main: "1", restoring: true, restoreRoom: &room, pending: "login", request: 1}
+	a.together.busy = "restore"
+	connectTestEvent(t, a, "ACTION_ERROR", map[string]any{"id": 1, "message": "expired"})
+	if a.connect.client != nil || !a.connect.restoring || a.connect.restoreRoom != &room || a.inTogether() {
+		t.Fatalf("failed login lost the existing room: %+v", a.connect)
+	}
+	a.connectStart()
+	if len(client.calls) != 1 || client.calls[0]["expectedRoom"] != room.ID || client.calls[0]["restoreOnly"] != false {
+		t.Fatalf("manual retry lost the room or prevented a new scan: %v", client.calls)
+	}
 }
 
 // Cloudy keeps playing on failure and pauses only after its own transfer confirms.
@@ -342,12 +440,15 @@ func TestConnectDevicePanelFrames(t *testing.T) {
 	for _, scene := range []struct {
 		name                                 string
 		dark, nowPlaying, room, disconnected bool
+		restoring, restoreFailed             bool
 		width                                int
 	}{
 		{name: "light", room: true, width: 1280},
 		{name: "dark-narrow", dark: true, room: true, width: 900},
 		{name: "now-playing-reconnect", dark: true, nowPlaying: true, room: true, disconnected: true, width: 1100},
 		{name: "signed-out", width: 900},
+		{name: "restart-restoring", restoring: true, width: 900},
+		{name: "restart-retry-dark", dark: true, restoring: true, restoreFailed: true, width: 900},
 	} {
 		t.Run(scene.name, func(t *testing.T) {
 			a := newTestApp()
@@ -366,6 +467,14 @@ func TestConnectDevicePanelFrames(t *testing.T) {
 				if scene.disconnected {
 					a.connect.snap.NIMConnected = false
 					a.connect.status = "连接暂时中断，正在重试"
+				}
+			}
+			if scene.restoring {
+				a.profile = &music.Account{ID: "1", Name: "测试账号"}
+				a.connect.restoring = true
+				a.connect.pending, a.connect.status = "login", "正在恢复跨设备连接…"
+				if scene.restoreFailed {
+					a.connect.pending, a.connect.status = "", "小号登录已失效，请重新连接小号"
 				}
 			}
 			a.connect.open = true
