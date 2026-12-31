@@ -528,6 +528,9 @@ func (p *Player) endRadio() {
 // Radio returns the name of the radio playing, or "".
 func (p *Player) Radio() string { return p.radio }
 
+// WaitingForRadio reports whether the next song is waiting on the live feed.
+func (p *Player) WaitingForRadio() bool { return p.awaiting }
+
 // RadioGeneration changes when a queue or a radio replaces the current one.
 // A pending first radio response must not replace that newer selection.
 func (p *Player) RadioGeneration() int { return p.radioGen }
@@ -548,9 +551,13 @@ func (p *Player) refill() {
 			return
 		}
 		p.feeding = false
+		before := len(p.queue)
 		p.appendTracks(more)
 		switch {
 		case !p.awaiting:
+			if len(p.queue) != before {
+				p.sync()
+			}
 		case p.at+1 < len(p.order):
 			p.awaiting = false
 			p.load(p.at + 1)

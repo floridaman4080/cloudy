@@ -5,6 +5,8 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -43,6 +45,162 @@ func connectTestEvent(t *testing.T, a *app, kind string, payload any) {
 		t.Fatal(err)
 	}
 	a.connectEvent(connect.Event{Kind: kind, Data: data})
+}
+
+// Opening the phone's player can report an older finite list. Moving through
+// that list must keep Cloudy's radio feed and publish each new batch.
+func TestConnectRadioKeepsRefillingOnPhoneCommands(t *testing.T) {
+	a, loads := togetherLoadingApp(t)
+	a.together.in = false
+	client := connectTestRoom(a)
+	a.connect.mode = "sync"
+	a.connect.snap.Mode = music.RoomOrderLoop
+	var feed func([]music.Track)
+	asked := 0
+	a.pl.AttachRadio(fmRadio(music.FMDefault), func(got func([]music.Track)) { feed = got; asked++ })
+	a.pl.Changed = a.connectNoteLocal
+	a.connectRememberLocal()
+	gen := a.pl.RadioGeneration()
+	// Phone opens on a shorter room snapshot, still playing the same song.
+	snapshot := a.connect.snap
+	snapshot.Queue = []string{"1", "2"}
+	snapshot.Command = &connect.Playback{Song: "1", Actor: "phone-main", ServerSeq: 2, Type: "PROGRESS", Playing: true, Progress: 10000}
+	connectTestEvent(t, a, "HTTP_OBSERVED", snapshot)
+	if a.pl.RadioGeneration() != gen || a.pl.Radio() == "" || len(a.pl.Queue()) != 3 || len(client.calls) != 1 || client.calls[0]["action"] != "queue" {
+		t.Fatalf("phone's list replaced the radio: mode %q, queue %d, calls %v", a.pl.Radio(), len(a.pl.Queue()), client.calls)
+	}
+	// The phone cuts to the second song while the list update is in flight.
+	connectTestEvent(t, a, "NIM_EVENT", map[string]any{"song": "2", "former": "1", "playing": "PLAY", "type": "GOTO", "actor": "phone-main", "serverSeq": 3})
+	snapshot = a.connect.snap
+	snapshot.Queue = []string{"1", "2", "3"}
+	connectTestEvent(t, a, "HTTP_OBSERVED", snapshot)
+	connectTestEvent(t, a, "QUEUE_SYNCED", map[string]any{"id": a.connect.request, "applied": true})
+	loads.settle(t, a, 1)
+	if a.pl.Current().ID != "2" || a.pl.RadioGeneration() != gen || asked != 1 || feed == nil || len(client.calls) != 1 {
+		t.Fatalf("remote selection did not preserve the feed: song %v, radio %q, requests %d, calls %v", a.pl.Current(), a.pl.Radio(), asked, client.calls)
+	}
+	batch := func(first int) []music.Track {
+		tracks := make([]music.Track, 3)
+		for i := range tracks {
+			tracks[i] = loads.tracks[0]
+			tracks[i].ID = strconv.Itoa(first + i)
+		}
+		return tracks
+	}
+	feed(batch(4))
+	if len(a.pl.Queue()) != 6 || len(client.calls) != 2 || client.calls[1]["action"] != "queue" || !slices.Equal(client.calls[1]["queue"].([]string), []string{"1", "2", "3", "4", "5", "6"}) {
+		t.Fatalf("radio refill was not published independently of playback: %v", client.calls)
+	}
+	// A NIM event may precede the HTTP snapshot carrying the new three songs.
+	connectTestEvent(t, a, "QUEUE_SYNCED", map[string]any{"id": a.connect.request, "applied": false})
+	connectTestEvent(t, a, "NIM_EVENT", map[string]any{"song": "5", "former": "2", "playing": "PLAY", "type": "GOTO", "actor": "phone-main", "serverSeq": 4})
+	loads.settle(t, a, 1)
+	if a.pl.Current().ID != "5" || asked != 2 || a.pl.RadioGeneration() != gen {
+		t.Fatalf("the next batch stopped following: song %v, requests %d, radio %q", a.pl.Current(), asked, a.pl.Radio())
+	}
+	// Observe the room's six-track list, then deliver the next batch.
+	snapshot = a.connect.snap
+	snapshot.Queue = []string{"1", "2", "3", "4", "5", "6"}
+	a.connect.radioRetryAt = time.Time{}
+	connectTestEvent(t, a, "HTTP_OBSERVED", snapshot)
+	feed(batch(7))
+	if len(a.pl.Queue()) != 9 || len(client.calls) != 3 || client.calls[2]["action"] != "queue" || a.pl.RadioGeneration() != gen {
+		t.Fatalf("second refill did not extend the queue: %d, %v", len(a.pl.Queue()), client.calls)
+	}
+}
+
+// A long-running radio keeps all its local recommendations while sharing a
+// room-compatible subset containing the current track.
+func TestConnectRadioLongQueueUsesWindow(t *testing.T) {
+	a, loads := togetherLoadingApp(t)
+	a.together.in = false
+	var tracks []music.Track
+	for i := 1; i <= 501; i++ {
+		tr := loads.tracks[0]
+		tr.ID = strconv.Itoa(i)
+		tracks = append(tracks, tr)
+	}
+	a.pl.Cue(tracks)
+	if a.connectTransfer() != nil {
+		t.Fatal("regular playlist exceeds the room limit")
+	}
+	a.pl.AttachRadio(fmRadio(music.FMDefault), func(func([]music.Track)) {})
+	v := a.connectTransfer()
+	if v == nil || len(v["queue"].([]string)) != 500 || !slices.Contains(v["queue"].([]string), a.pl.Current().ID) || len(a.pl.Queue()) != 501 {
+		t.Fatalf("wrong shared radio window: %v", v)
+	}
+	a.pl.Go(500, 0, false)
+	loads.settle(t, a, 1)
+	v = a.connectTransfer()
+	if v == nil || len(v["queue"].([]string)) != 500 || !slices.Contains(v["queue"].([]string), "501") || len(a.pl.Queue()) != 501 {
+		t.Fatalf("radio cannot advance past the room limit: %v", v)
+	}
+}
+
+// If the phone has reached its short final playlist, Cloudy waits for the
+// next radio batch and advances instead of waiting for the phone to loop.
+func TestConnectRadioContinuesAtSharedListEnd(t *testing.T) {
+	a, loads := togetherLoadingApp(t)
+	a.together.in = false
+	a.pl.Cue(loads.tracks[:1])
+	a.pl.Hold(time.Second)
+	client := connectTestRoom(a)
+	a.connect.mode = "sync"
+	a.connect.snap.Queue = []string{"1"}
+	var feed func([]music.Track)
+	a.pl.AttachRadio(fmRadio(music.FMDefault), func(got func([]music.Track)) { feed = got })
+	a.pl.Changed = a.connectNoteLocal
+	a.connectRememberLocal()
+	if a.connectHoldAfterSong() || !a.connect.syncLead || feed == nil {
+		t.Fatal("radio incorrectly waits for the phone's finite playlist")
+	}
+	a.pl.Next()
+	a.connectPublishLocal()
+	if len(client.calls) != 0 {
+		t.Fatalf("published the ended song while awaiting the radio feed: %v", client.calls)
+	}
+	feed(loads.tracks[1:])
+	loads.settle(t, a, 1)
+	if a.pl.Current().ID != "2" || a.pl.Radio() == "" || len(client.calls) != 1 || client.calls[0]["action"] != "transfer" || client.calls[0]["song"] != "2" {
+		t.Fatalf("the next batch did not continue synchronized playback: %v, %q, %v", a.pl.Current(), a.pl.Radio(), client.calls)
+	}
+}
+
+// A Next command from a truncated phone list may point back to its first
+// song, but the radio should advance to its real next song instead.
+func TestConnectRadioPhoneNextDoesNotWrap(t *testing.T) {
+	a, loads := togetherLoadingApp(t)
+	a.together.in = false
+	client := connectTestRoom(a)
+	a.connect.mode = "sync"
+	a.connect.snap.Queue = []string{"1"}
+	a.pl.AttachRadio(fmRadio(music.FMDefault), func(func([]music.Track)) {})
+	a.pl.Changed = a.connectNoteLocal
+	a.connectRememberLocal()
+	connectTestEvent(t, a, "NIM_EVENT", map[string]any{"song": "1", "former": "1", "playing": "PLAY", "type": "NEXT", "actor": "phone-main", "serverSeq": 2})
+	loads.settle(t, a, 1)
+	if a.pl.Current().ID != "2" || a.pl.Radio() == "" || len(client.calls) != 1 || client.calls[0]["song"] != "2" {
+		t.Fatalf("phone wrapped the radio playlist: %v, %v", a.pl.Current(), client.calls)
+	}
+}
+
+// An explicit remote selection outside the radio's songs remains a normal
+// playlist transition, which really ends the local radio.
+func TestConnectRadioAllowsDifferentPhonePlaylist(t *testing.T) {
+	a, loads := togetherLoadingApp(t)
+	a.together.in = false
+	connectTestRoom(a)
+	a.connect.mode = "sync"
+	a.pl.AttachRadio(fmRadio(music.FMDefault), func(func([]music.Track)) {})
+	newTrack := loads.tracks[0]
+	newTrack.ID = "4"
+	a.connect.snap.Queue = []string{"4"}
+	a.connect.snap.Command = &connect.Playback{Song: "4", Actor: "phone-main", ServerSeq: 3, Playing: true}
+	a.connectLoaded("4", []string{"4"}, []music.Track{newTrack}, "sync", nil)
+	loads.settle(t, a, 1)
+	if a.pl.Radio() != "" || a.pl.Current().ID != "4" || len(a.pl.Queue()) != 1 {
+		t.Fatalf("explicit different playlist stayed on the FM: %q, %v", a.pl.Radio(), a.pl.Queue())
+	}
 }
 
 // Restarting Cloudy must recognise the same room as a cross-device room,

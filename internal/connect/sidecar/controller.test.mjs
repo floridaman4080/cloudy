@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 
 const plugin = `
 import { existsSync } from "node:fs";
-let active=process.env.CLOUDY_TEST_EXISTING_ROOM, command;
+let active=process.env.CLOUDY_TEST_EXISTING_ROOM, command, list={display:["1","2"],mode:"ORDER_LOOP"};
 if(active){
  globalThis.testRoom=active;
  command={song:"1",playing:true,progress:10000,type:"PLAY",user:"1",serverSeq:Date.now()-5000};
@@ -34,9 +34,11 @@ export const cloudy = {together:{
   active=room;
   globalThis.testRoom=room;
   command={song:"1",playing:true,progress:0,type:"PLAY",user:"1",serverSeq:1};
+  list={display:["1","2"],mode:"ORDER_LOOP"};
   return {id:room};
  },
- async sync() {return {command,list:{display:["1","2"],mode:"ORDER_LOOP"}}},
+ async sync() {return {command,list}},
+ async replace(input) {list=input.list},
  async heartbeat() {return {next:5000}},
  async send({report}) {
   command={...report,user:"2",clientSeq:report.seq,serverSeq:Date.now()};
@@ -91,6 +93,7 @@ test("the sidecar confirms playback, recovers the same room, and resets when joi
  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
  const send=(input)=>child.stdin.write(JSON.stringify(input)+"\n");
  const observed=[];
+ let lastSnapshot;
  const read=async kind=>{
   for(;;){
    const {value,done}=await lines.next();
@@ -100,6 +103,7 @@ test("the sidecar confirms playback, recovers the same room, and resets when joi
    const [,event,data]=match;
    const payload=JSON.parse(data);
    observed.push(event);
+   if(event==="HTTP_OBSERVED")lastSnapshot=payload;
    if(event===kind)return payload;
    assert.notEqual(event,"ACTION_ERROR",payload.message);
   }
@@ -120,6 +124,17 @@ test("the sidecar confirms playback, recovers the same room, and resets when joi
  assert.equal(transferred.playing,true);
  assert.ok(transferred.progress>=3500);
  assert.equal(observed.includes("CONFIRMED"),false);
+ const beforeQueue=observed.filter(event=>event==="NIM_EVENT").length;
+ send({action:"queue",id:8,queue:["1","2","3","4","5"],random:[],mode:"ORDER_LOOP",song:"2"});
+ assert.deepEqual(await read("QUEUE_SYNCED"),{id:8,applied:true});
+ assert.deepEqual(lastSnapshot.queue,["1","2","3","4","5"]);
+ assert.equal(lastSnapshot.command.song,"2");
+ assert.equal(lastSnapshot.command.serverSeq,transferred.serverSeq);
+ assert.equal(observed.filter(event=>event==="NIM_EVENT").length,beforeQueue);
+ // If the phone moved outside the proposed list, do not replace it.
+ send({action:"queue",id:9,queue:["1","3"],random:[],mode:"ORDER_LOOP",song:"1"});
+ assert.deepEqual(await read("QUEUE_SYNCED"),{id:9,applied:false});
+ assert.deepEqual(lastSnapshot.queue,["1","2","3","4","5"]);
  await writeFile(missing,"");
  assert.equal((await read("ROOM_ENDED")).recovering,true);
  await unlink(missing);

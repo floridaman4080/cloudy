@@ -267,15 +267,39 @@ async function login(input){
   out("ROOM_NOT_FOUND");
  }
 }
+function checkedQueue(input){
+ const queue=input.queue;
+ if(!Array.isArray(queue)||!queue.length||queue.length>500||new Set(queue).size!==queue.length||queue.some(id=>!/^\d+$/.test(id))||!queue.includes(input.song))throw new Error("当前队列无法同步");
+ return queue;
+}
+function queueMatches(input,queue){
+ const mode=["ORDER_LOOP","SINGLE_LOOP","RANDOM"].includes(input.mode)?input.mode:"ORDER_LOOP";
+ return JSON.stringify(queue)===JSON.stringify(latest?.list?.display)&&mode===latest?.list?.mode&&
+  (mode!=="RANDOM"||JSON.stringify(input.random)===JSON.stringify(latest?.list?.random));
+}
+async function replaceQueue(input,queue){
+ const mode=["ORDER_LOOP","SINGLE_LOOP","RANDOM"].includes(input.mode)?input.mode:"ORDER_LOOP";
+ if(!queueMatches(input,queue)){
+  await together.replace({room,list:{display:queue,random:input.random,mode,versions:latest?.list?.versions??[]}});
+ }
+}
+async function syncQueue(input){
+ const queue=checkedQueue(input);
+ await observe(false);
+ if(!room||!command)throw new Error("暂未取得手机播放状态");
+ // A radio refill supplies choices; it must not overwrite a song the
+ // phone has just selected outside that list or send play/seek commands.
+ if(queue.includes(command.song)){
+  await replaceQueue(input,queue);
+  await observe(false);
+ }
+ out("QUEUE_SYNCED",{id:input.id,applied:queueMatches(input,queue)});
+}
 async function transfer(input){
  await observe(false);
  if(!room||!command)throw new Error("暂未取得手机播放状态");
- const queue=input.queue;
- if(!Array.isArray(queue)||!queue.length||queue.length>500||new Set(queue).size!==queue.length||queue.some(id=>!/^\d+$/.test(id))||!queue.includes(input.song))throw new Error("当前队列无法同步")
- const mode=["ORDER_LOOP","SINGLE_LOOP","RANDOM"].includes(input.mode)?input.mode:"ORDER_LOOP";
- if(JSON.stringify(queue)!==JSON.stringify(latest?.list?.display)||mode!==latest?.list?.mode||mode==="RANDOM"&&JSON.stringify(input.random)!==JSON.stringify(latest?.list?.random)){
-  await together.replace({room,list:{display:queue,random:input.random,mode,versions:latest?.list?.versions??[]}});
- }
+ const queue=checkedQueue(input);
+ await replaceQueue(input,queue);
  const sameSong=command.song===input.song, formerProgress=currentProgress();
  if(!sameSong)await sendReport({type:"GOTO",song:input.song,former:command.song,playing:input.playing,progress:0});
  const elapsed=input.playing&&Number.isFinite(input.observedAt)?Math.max(0,Date.now()-input.observedAt):0;
@@ -308,6 +332,7 @@ async function handle(input){
   case "connect":await connectNim();break;
   case "cancel-recovery":recoveringRoom=undefined;break;
   case "transfer":await transfer(input);break;
+  case "queue":await syncQueue(input);break;
   case "leave":if(room)await together.end({room});await detachRoom();break;
   case "snapshot":out("SNAPSHOT",{http:await observe(),nim:nimSummary()});break;
   case "play":

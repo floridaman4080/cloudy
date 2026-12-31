@@ -47,6 +47,7 @@ type connectState struct {
 	applying, holdingEnd                    bool
 	syncLead, syncDirty                     bool
 	syncRetryAt                             time.Time
+	radioRetryAt                            time.Time
 	lastApplied                             int64
 	local                                   togetherTold
 	loadSong                                string
@@ -243,8 +244,13 @@ func (a *app) connectRollback() {
 	}
 	r.applying = true
 	if h.hadSession {
-		if a.pl.Restore(h.previous) && h.wasPlaying {
-			a.pl.SetPlaying(true)
+		if a.pl.Restore(h.previous) {
+			if h.previous.Radio != "" {
+				a.pl.AttachRadio(h.previous.Radio, a.radioFeed(h.previous.Radio))
+			}
+			if h.wasPlaying {
+				a.pl.SetPlaying(true)
+			}
 		}
 	} else {
 		a.pl.Clear()
@@ -360,6 +366,7 @@ func (a *app) connectEvent(e connect.Event) {
 		} else if !wasConnected && r.mode == "phone" {
 			a.connectNoteLocal()
 		}
+		a.connectSyncRadioQueue()
 	case "NIM_EVENT":
 		var v struct {
 			Song, Former, Playing, Type, Actor         string
@@ -451,6 +458,26 @@ func (a *app) connectEvent(e connect.Event) {
 			a.connectNoteLocal()
 			a.connectLeadObserve(r.snap.Command)
 		}
+	case "QUEUE_SYNCED":
+		var v struct {
+			ID      int
+			Applied bool
+		}
+		if json.Unmarshal(e.Data, &v) != nil || v.ID != r.request || r.pending != "sync-radio-queue" {
+			return
+		}
+		r.pending, r.status = "", "同步播放"
+		if v.Applied {
+			r.radioRetryAt = time.Time{}
+		}
+		local := a.togetherLocal()
+		if r.mode == "sync" && r.snap.Command != nil && r.snap.Command.Actor == "phone-main" && r.snap.Command.ServerSeq > r.lastApplied &&
+			local.Song == r.local.song && local.Playing == r.local.playing && abs64((local.Position-r.local.posAt(time.Now())).Milliseconds()) <= 2000 {
+			a.connectFollow(*r.snap.Command, false)
+		} else {
+			a.connectNoteLocal()
+		}
+		a.connectSyncRadioQueue()
 	case "ROOM_ENDED":
 		var v struct{ Recovering bool }
 		_ = json.Unmarshal(e.Data, &v)
@@ -484,12 +511,16 @@ func (a *app) connectEvent(e connect.Event) {
 				return
 			}
 			publishing := r.pending == "sync-publish"
+			radioQueue := r.pending == "sync-radio-queue"
 			a.connectFail(v.Message)
 			r.code = nil
 			if publishing && r.syncLead {
 				r.syncDirty = true
 				r.syncRetryAt = time.Now().Add(5 * time.Second)
 				r.status = "本机继续播放，等待手机同步"
+			}
+			if radioQueue {
+				r.radioRetryAt = time.Now().Add(5 * time.Second)
 			}
 		}
 	case "POLL_ERROR":
@@ -552,8 +583,21 @@ func connectProgress(p connect.Playback) int64 {
 
 func (a *app) connectFollow(p connect.Playback, fresh bool) {
 	r := &a.connect
-	if !slices.Contains(r.snap.Queue, p.Song) {
+	radioIndex := a.connectRadioIndex(p.Song)
+	if radioIndex < 0 && !slices.Contains(r.snap.Queue, p.Song) {
 		return
+	}
+	if radioIndex >= 0 {
+		defer a.connectSyncRadioQueue()
+		cur := a.pl.Current()
+		if p.Type == music.RoomNext && p.Playing && p.ServerSeq > r.lastApplied && cur != nil && p.Former == cur.ID && a.pl.NextIndex() != radioIndex {
+			// A phone with an older radio list can wrap to its first song.
+			// A Next command still means the next local recommendation.
+			r.lastApplied = p.ServerSeq
+			a.connectTakeLead()
+			a.pl.Next()
+			return
+		}
 	}
 	room := together.Local{Queue: r.snap.Queue, Mode: r.snap.Mode}
 	if room.Mode == "" {
@@ -563,7 +607,7 @@ func (a *app) connectFollow(p connect.Playback, fresh bool) {
 		room.Shuffled = r.snap.Random
 	}
 	matches := localKey(a.togetherLocal()) == localKey(room)
-	if cur := a.pl.Current(); cur != nil && cur.Ref() == (music.Ref{Source: music.NetEase, ID: p.Song}) && matches {
+	if cur := a.pl.Current(); cur != nil && cur.Ref() == (music.Ref{Source: music.NetEase, ID: p.Song}) && (matches || radioIndex >= 0) {
 		pos := connectProgress(p)
 		drift := abs64(a.pl.Position().Milliseconds()-pos) > 1400
 		if !fresh && p.ServerSeq <= r.lastApplied {
@@ -591,9 +635,38 @@ func (a *app) connectFollow(p connect.Playback, fresh bool) {
 		a.connectRememberLocal()
 		return
 	}
+	if radioIndex >= 0 {
+		// A shared room reports a finite playlist. Moving to another song
+		// that Cloudy already queued for the radio must keep its live feed.
+		if !fresh && p.ServerSeq <= r.lastApplied {
+			return
+		}
+		r.loadGen++
+		r.loadSong, r.loadQueue = "", nil
+		r.lastApplied = p.ServerSeq
+		r.applying, r.syncTarget = true, p.Song
+		a.pl.Go(radioIndex, time.Duration(connectProgress(p))*time.Millisecond, p.Playing)
+		r.applying = false
+		r.syncChoice = a.pl.Choice()
+		if !a.pl.Loading() {
+			r.syncTarget = ""
+		}
+		r.status = "同步播放"
+		a.connectRememberLocal()
+		return
+	}
 	if r.loadSong != p.Song || !slices.Equal(r.loadQueue, r.snap.Queue) {
 		a.connectLoad(p, "sync")
 	}
+}
+
+func (a *app) connectRadioIndex(song string) int {
+	if a.pl.Radio() == "" {
+		return -1
+	}
+	return slices.IndexFunc(a.pl.Queue(), func(t music.Track) bool {
+		return t.Ref() == (music.Ref{Source: music.NetEase, ID: song})
+	})
 }
 
 func abs64(n int64) int64 {
@@ -734,7 +807,13 @@ func (a *app) connectApply(tracks []music.Track, p connect.Playback) {
 	cur := a.pl.Current()
 	same := cur != nil && cur.Ref() == tracks[start].Ref()
 	r.applying = true
-	a.pl.Share(tracks, order, playerMode(r.snap.Mode), start, pos, p.Playing)
+	if radioIndex := a.connectRadioIndex(p.Song); radioIndex >= 0 {
+		if !same {
+			a.pl.Go(radioIndex, pos, p.Playing)
+		}
+	} else {
+		a.pl.Share(tracks, order, playerMode(r.snap.Mode), start, pos, p.Playing)
+	}
 	if same {
 		a.pl.SetPlayingAt(pos, p.Playing)
 	}
@@ -744,8 +823,24 @@ func (a *app) connectApply(tracks []music.Track, p connect.Playback) {
 
 func (a *app) connectTransfer() map[string]any {
 	s, ok := a.pl.Session()
-	if !ok || len(s.Queue) > 500 || len(s.Queue) == 0 {
+	if !ok || len(s.Queue) == 0 {
 		return nil
+	}
+	if len(s.Queue) > 500 {
+		if s.Radio == "" {
+			return nil
+		}
+		// The room accepts at most 500 tracks; keep the full radio history
+		// locally and share a moving window around the current song.
+		start := min(max(0, s.At-100), len(s.Order)-500)
+		window := make([]music.Track, 0, 500)
+		for _, i := range s.Order[start : start+500] {
+			window = append(window, s.Queue[i])
+		}
+		s.Queue, s.Order = window, make([]int, len(window))
+		for i := range s.Order {
+			s.Order[i] = i
+		}
 	}
 	q := make([]string, 0, len(s.Queue))
 	seen := make(map[string]bool, len(s.Queue))
@@ -763,6 +858,30 @@ func (a *app) connectTransfer() map[string]any {
 		}
 	}
 	return map[string]any{"action": "transfer", "queue": q, "random": order, "mode": togetherMode(a.pl.Mode()), "song": a.pl.Current().ID, "progress": s.Position, "playing": a.pl.Playing()}
+}
+
+// Extend the room's finite list when the local radio refills, independently
+// of playback commands. A phone that selected another song is reconciled
+// first rather than having its playback overwritten by the list update.
+func (a *app) connectSyncRadioQueue() {
+	r := &a.connect
+	if r.mode != "sync" || r.syncLead || !a.connectReady() || a.pl.Loading() || a.pl.WaitingForRadio() || a.pl.Radio() == "" ||
+		time.Now().Before(r.radioRetryAt) || a.pl.Current() == nil || r.snap.Command.Song != a.pl.Current().ID {
+		return
+	}
+	v := a.connectTransfer()
+	if v == nil {
+		return
+	}
+	mode := v["mode"].(string)
+	if slices.Equal(v["queue"].([]string), r.snap.Queue) && mode == r.snap.Mode &&
+		(mode != music.RoomRandom || slices.Equal(v["random"].([]string), r.snap.Random)) {
+		return
+	}
+	v["action"] = "queue"
+	// The server may announce the updated queue only on a later poll.
+	r.radioRetryAt = time.Now().Add(3 * time.Second)
+	a.connectSend("sync-radio-queue", v)
 }
 
 func (a *app) connectReady() bool {
@@ -849,7 +968,7 @@ func (a *app) connectPublishLocal() {
 	r := &a.connect
 	if r.mode != "sync" || !r.syncLead || !r.syncDirty || r.pending != "" ||
 		!r.snap.RoomPresent || !r.snap.ControllerPresent || !r.snap.NIMConnected ||
-		a.inTogether() || a.pl.Loading() || time.Now().Before(r.syncRetryAt) {
+		a.inTogether() || a.pl.Loading() || a.pl.WaitingForRadio() || time.Now().Before(r.syncRetryAt) {
 		return
 	}
 	v := a.connectTransfer()
@@ -884,7 +1003,7 @@ func (a *app) connectLeadObserve(p *connect.Playback) {
 	}
 	l := a.togetherLocal()
 	matched := l.Song == p.Song && abs64(l.Position.Milliseconds()-connectProgress(*p)) <= 2500
-	advancedFromCurrent := (p.Type == music.RoomGoto || p.Type == music.RoomNext) && p.Former == l.Song && slices.Contains(r.snap.Queue, p.Song)
+	advancedFromCurrent := (p.Type == music.RoomGoto || p.Type == music.RoomNext) && p.Former == l.Song && (slices.Contains(r.snap.Queue, p.Song) || a.connectRadioIndex(p.Song) >= 0)
 	if l.Song != "" && (matched || advancedFromCurrent) {
 		a.connectResetLead()
 		a.connectFollow(*p, true)
@@ -909,6 +1028,15 @@ func (a *app) connectHoldAfterSong() bool {
 	if !r.snap.Connected() || r.snap.Command == nil || a.pl.Current() == nil {
 		a.connectTakeLead()
 		return false
+	}
+	if a.pl.Radio() != "" {
+		next := a.pl.NextIndex()
+		if next < 0 || !slices.Contains(r.snap.Queue, a.pl.Queue()[next].ID) {
+			// The phone's finite list would wrap here. Let the radio obtain
+			// its next recommendation and send that when it is ready.
+			a.connectTakeLead()
+			return false
+		}
 	}
 	wait := &connectEndWait{
 		song: a.pl.Current().Ref(), choice: a.pl.Choice(),
@@ -986,6 +1114,7 @@ func (a *app) connectNoteLocal() {
 				a.connectSaveMode()
 			}
 			a.connectRememberLocal()
+			a.connectSyncRadioQueue()
 			return
 		}
 	}
@@ -1003,6 +1132,11 @@ func (a *app) connectNoteLocal() {
 	}
 	old := r.local
 	a.connectRememberLocal()
+	if a.pl.Radio() != "" && l.Song == old.song && localKey(l) != old.list && l.Playing == old.playing &&
+		abs64((l.Position-old.posAt(time.Now())).Milliseconds()) <= 2000 && l.Song == r.snap.Command.Song {
+		a.connectSyncRadioQueue()
+		return
+	}
 	if l.Song != old.song || localKey(l) != old.list {
 		if v := a.connectTransfer(); v != nil {
 			a.connectSend("sync-transfer", v)
