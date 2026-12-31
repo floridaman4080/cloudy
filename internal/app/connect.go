@@ -288,9 +288,11 @@ func (a *app) connectEvent(e connect.Event) {
 				a.connectResetLead()
 			}
 			r.pending, r.status = "", "实时指令已确认"
-			if r.mode == "sync" && r.syncLead && v.Song != "" {
-				a.connectResetLead()
+			if r.mode == "sync" && r.syncLead && !r.syncDirty && v.Song != "" {
 				if r.snap.Command == nil || v.ServerSeq >= r.snap.Command.ServerSeq {
+					if !a.connectLocalFM() {
+						a.connectResetLead()
+					}
 					r.snap.Command = &v.Playback
 					a.connectFollow(v.Playback, true)
 				}
@@ -416,7 +418,13 @@ func connectProgress(p connect.Playback) int64 {
 
 func (a *app) connectFollow(p connect.Playback, fresh bool) {
 	r := &a.connect
-	if !slices.Contains(r.snap.Queue, p.Song) {
+	local := a.togetherLocal()
+	localFM := r.syncLead && a.connectLocalFM()
+	queue := r.snap.Queue
+	if localFM {
+		queue = local.Queue
+	}
+	if !slices.Contains(queue, p.Song) {
 		return
 	}
 	room := together.Local{Queue: r.snap.Queue, Mode: r.snap.Mode}
@@ -426,7 +434,7 @@ func (a *app) connectFollow(p connect.Playback, fresh bool) {
 	if room.Mode == music.RoomRandom {
 		room.Shuffled = r.snap.Random
 	}
-	matches := localKey(a.togetherLocal()) == localKey(room)
+	matches := localFM || localKey(local) == localKey(room)
 	if cur := a.pl.Current(); cur != nil && cur.Ref() == (music.Ref{Source: music.NetEase, ID: p.Song}) && matches {
 		pos := connectProgress(p)
 		drift := abs64(a.pl.Position().Milliseconds()-pos) > 1400
@@ -452,6 +460,18 @@ func (a *app) connectFollow(p connect.Playback, fresh bool) {
 		}
 		r.applying = false
 		r.status = "同步播放"
+		a.connectRememberLocal()
+		return
+	}
+	if localFM {
+		// A phone skip within this station must keep the desktop's FM feed.
+		i := slices.IndexFunc(a.pl.Queue(), func(t music.Track) bool {
+			return t.Ref() == (music.Ref{Source: music.NetEase, ID: p.Song})
+		})
+		r.lastApplied = p.ServerSeq
+		r.applying = true
+		a.pl.Go(i, time.Duration(connectProgress(p))*time.Millisecond, p.Playing)
+		r.applying = false
 		a.connectRememberLocal()
 		return
 	}
@@ -745,10 +765,17 @@ func (a *app) connectLeadObserve(p *connect.Playback) {
 		return
 	}
 	l := a.togetherLocal()
+	queue := r.snap.Queue
+	localFM := a.connectLocalFM()
+	if localFM {
+		queue = l.Queue
+	}
 	matched := l.Song == p.Song && abs64(l.Position.Milliseconds()-connectProgress(*p)) <= 2500
-	advancedFromCurrent := (p.Type == music.RoomGoto || p.Type == music.RoomNext) && p.Former == l.Song && slices.Contains(r.snap.Queue, p.Song)
+	advancedFromCurrent := (p.Type == music.RoomGoto || p.Type == music.RoomNext) && p.Former == l.Song && slices.Contains(queue, p.Song)
 	if l.Song != "" && (matched || advancedFromCurrent) {
-		a.connectResetLead()
+		if !localFM {
+			a.connectResetLead()
+		}
 		a.connectFollow(*p, true)
 		return
 	}
@@ -761,6 +788,8 @@ func connectLocalChanged(l together.Local, old togetherTold) bool {
 		abs64((l.Position-old.posAt(time.Now())).Milliseconds()) > 2000
 }
 
+func (a *app) connectLocalFM() bool { return strings.HasPrefix(a.pl.Radio(), "fm:") }
+
 // A synchronised player normally waits for the phone to advance. When the
 // phone app is closed it can leave the room connected without doing so.
 func (a *app) connectHoldAfterSong() bool {
@@ -768,12 +797,14 @@ func (a *app) connectHoldAfterSong() bool {
 	if r.mode != "sync" || r.syncLead {
 		return false
 	}
-	if !r.snap.Connected() || r.snap.Command == nil || a.pl.Current() == nil {
+	cur := a.pl.Current()
+	if a.connectLocalFM() || !r.snap.Connected() || r.snap.Command == nil || cur == nil ||
+		cur.Ref() != (music.Ref{Source: music.NetEase, ID: r.snap.Command.Song}) {
 		a.connectTakeLead()
 		return false
 	}
 	wait := &connectEndWait{
-		song: a.pl.Current().Ref(), choice: a.pl.Choice(),
+		song: cur.Ref(), choice: a.pl.Choice(),
 		position: a.pl.Position(), sequence: r.snap.Command.ServerSeq,
 	}
 	r.holdingEnd, r.endWait = true, wait
@@ -795,9 +826,10 @@ func (a *app) connectEndTimeout(wait *connectEndWait) {
 	if r.mode != "sync" && r.mode != "" {
 		return
 	}
-	if p := r.snap.Command; r.snap.Connected() && p != nil &&
-		(p.Song != wait.song.ID || (p.ServerSeq > wait.sequence && !p.Playing)) {
-		// The phone advanced or explicitly paused while we were waiting.
+	if p := r.snap.Command; r.snap.Connected() && p != nil && p.Actor == "phone-main" &&
+		p.Song == wait.song.ID && p.ServerSeq > wait.sequence && p.Type == music.RoomPause {
+		// An applied advance already moved the player. Only an explicit pause
+		// can keep the desktop here when the next phone song never loaded.
 		return
 	}
 	if r.mode == "sync" {
@@ -819,6 +851,9 @@ func (a *app) connectNoteLocal() {
 	if r.pending == "local-load" {
 		a.connectLocalReady()
 		return
+	}
+	if r.mode == "sync" && !r.syncLead && r.syncTarget == "" && a.connectLocalFM() {
+		a.connectTakeLead()
 	}
 	if r.mode == "sync" && !a.pl.Loading() && r.syncTarget == "" {
 		l := a.togetherLocal()

@@ -161,26 +161,121 @@ func TestConnectSyncContinuesWhenPhoneDoesNotAdvance(t *testing.T) {
 	}
 }
 
-// A phone that advanced, or explicitly paused, during the grace period keeps
-// the authority it had before the local song ended.
-func TestConnectSyncEndKeepsPhoneCommand(t *testing.T) {
-	for _, command := range []connect.Playback{
-		{Song: "2", Playing: true, ServerSeq: 2},
-		{Song: "1", Playing: false, ServerSeq: 2},
-	} {
-		a := newTestApp()
-		a.pl.Cue([]music.Track{privateSong("1", "一"), privateSong("2", "二")})
-		a.pl.Hold(time.Second)
-		connectTestRoom(a)
-		a.connect.mode = "sync"
-		a.connectHoldAfterSong()
-		wait := a.connect.endWait
-		a.pl.SetPlaying(false)
-		a.connect.snap.Command = &command
-		a.connectEndTimeout(wait)
-		if a.connect.mode != "sync" || a.pl.Current().ID != "1" || a.pl.Playing() {
-			t.Fatalf("overrode phone command %+v", command)
+// Reopening desktop FM after following the phone must leave the desktop in
+// charge of FM's next song, even while the previous publish is unanswered.
+func TestConnectSyncReenteredFMAdvancesLocally(t *testing.T) {
+	a, loads := togetherLoadingApp(t)
+	a.together.in = false
+	a.pl.Changed = a.connectNoteLocal
+	a.pl.SetVolume(0)
+	for i := range loads.tracks {
+		loads.tracks[i].Duration = 5041
+	}
+	c := connectTestRoom(a)
+	name := fmRadio(music.FMDefault)
+	feed := func(got func([]music.Track)) { got(nil) }
+	a.pl.Share(loads.tracks, nil, playerMode(music.RoomOrderLoop), 0, 0, false)
+	session, ok := a.pl.Session()
+	if !ok || !a.pl.Restore(session) {
+		t.Fatal("the saved queue did not restore")
+	}
+	a.pl.AttachRadio(name, feed)
+	loads.settle(t, a, 1)
+	a.connect.snap.Command.Progress = 1200
+	a.connectSwitch("sync")
+	if !a.pl.Playing() || a.pl.Position() < 1200*time.Millisecond || a.pl.Radio() != name {
+		t.Fatal("the desktop did not resume the phone's song and preserve the restored FM")
+	}
+	a.exitRadio()
+	station := []music.Track{loads.tracks[1], loads.tracks[2]}
+	station[0].ID, station[1].ID = "4", "5"
+	a.pl.PlayRadio(name, station, feed)
+	loads.settle(t, a, 1)
+	if len(c.calls) != 1 || c.calls[0]["song"] != "4" || c.calls[0]["action"] != "transfer" {
+		t.Fatalf("the desktop did not publish the new FM queue: %v", c.calls)
+	}
+	first := a.connect.request
+	connectTestEvent(t, a, "NIM_EVENT", map[string]any{"song": "2", "former": "1", "playing": "PLAY", "type": "GOTO", "actor": "phone-main", "serverSeq": 2})
+	a.pl.HoldAfterSong = func() bool {
+		held := a.connectHoldAfterSong()
+		if held {
+			t.Fatal("the desktop waited for the phone while playing its own FM queue")
 		}
+		return held
+	}
+	a.pl.Seek(a.pl.Duration() - 100*time.Millisecond)
+	deadline := time.After(5 * time.Second)
+	for a.pl.Current().ID == "4" {
+		select {
+		case fn := <-loads.posted:
+			fn()
+		case <-deadline:
+			t.Fatal("FM playback did not advance from the end of the song")
+		}
+	}
+	loads.settle(t, a, 1)
+	if a.pl.Current().ID != "5" || !a.pl.Playing() || a.pl.Radio() != name {
+		t.Fatal("the next FM song did not start locally")
+	}
+	connectTestEvent(t, a, "TRANSFERRED", map[string]any{"id": first, "song": "4", "playing": true, "actor": "controller", "serverSeq": 3})
+	if len(c.calls) != 2 || c.calls[1]["song"] != "5" || a.connect.mode != "sync" {
+		t.Fatalf("the delayed acknowledgement did not publish the latest FM song: %v", c.calls)
+	}
+	connectTestEvent(t, a, "TRANSFERRED", map[string]any{"id": a.connect.request, "song": "5", "playing": true, "actor": "controller", "serverSeq": 4})
+	connectTestEvent(t, a, "NIM_EVENT", map[string]any{"song": "5", "playing": "PLAY", "type": "PROGRESS", "actor": "phone-main", "serverSeq": 5})
+	if !a.connect.syncLead || a.pl.Radio() != name {
+		t.Fatal("the phone catching up took over the desktop FM feed")
+	}
+	connectTestEvent(t, a, "NIM_EVENT", map[string]any{"song": "4", "former": "5", "playing": "PLAY", "type": "GOTO", "actor": "phone-main", "serverSeq": 6})
+	loads.settle(t, a, 1)
+	if a.pl.Current().ID != "4" || a.pl.Radio() != name || !a.pl.Playing() {
+		t.Fatal("a phone skip within the FM queue did not keep the desktop station playing")
+	}
+}
+
+// An unapplied remote advance must not leave the desktop at a finished song
+// when a pending sidecar request blocks the phone's update.
+func TestConnectSyncContinuesWhenPhoneAdvanceIsPending(t *testing.T) {
+	a, loads := togetherLoadingApp(t)
+	a.together.in = false
+	a.pl.Changed = a.connectNoteLocal
+	c := connectTestRoom(a)
+	a.connect.mode, a.connect.pending = "sync", "command"
+	if !a.connectHoldAfterSong() {
+		t.Fatal("the desktop did not start the end-of-song grace period")
+	}
+	wait := a.connect.endWait
+	a.pl.SetPlaying(false)
+	connectTestEvent(t, a, "NIM_EVENT", map[string]any{"song": "3", "former": "1", "playing": "PLAY", "type": "GOTO", "actor": "phone-main", "serverSeq": 2})
+	a.connectEndTimeout(wait)
+	if a.pl.Current().ID != "2" {
+		t.Fatal("the unapplied phone event prevented local playback from advancing")
+	}
+	loads.settle(t, a, 1)
+	if !a.pl.Playing() || !a.connect.syncLead || len(c.calls) != 0 {
+		t.Fatal("local playback did not continue in sync mode while the phone command was pending")
+	}
+	connectTestEvent(t, a, "CONFIRMED", map[string]any{"id": a.connect.request, "song": "3", "type": "PAUSE", "actor": "controller", "serverSeq": 3})
+	if len(c.calls) != 1 || c.calls[0]["song"] != "2" || !a.pl.Playing() {
+		t.Fatalf("a delayed confirmation overrode the next local song: %v", c.calls)
+	}
+}
+
+// An explicit phone pause during the grace period keeps the desktop paused.
+func TestConnectSyncEndKeepsPhonePause(t *testing.T) {
+	a := newTestApp()
+	a.pl.Cue([]music.Track{privateSong("1", "一"), privateSong("2", "二"), privateSong("3", "三")})
+	a.pl.Share(a.pl.Queue(), nil, playerMode(music.RoomOrderLoop), 0, 0, false)
+	a.pl.Hold(time.Second)
+	connectTestRoom(a)
+	a.connect.mode = "sync"
+	a.connectHoldAfterSong()
+	wait := a.connect.endWait
+	a.pl.SetPlaying(false)
+	connectTestEvent(t, a, "NIM_EVENT", map[string]any{"song": "1", "progress": 1000, "type": "PAUSE", "actor": "phone-main", "serverSeq": 2})
+	a.connectEndTimeout(wait)
+	if a.connect.mode != "sync" || a.connect.syncLead || a.pl.Current().ID != "1" || a.pl.Playing() {
+		t.Fatal("the desktop overrode an explicit phone pause")
 	}
 }
 

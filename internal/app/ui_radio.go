@@ -170,6 +170,10 @@ func (a *app) startRadio(name, failed string) {
 			a.toast = failed
 			return
 		}
+		if a.connect.mode == "sync" && strings.HasPrefix(name, "fm:") {
+			// Keep old phone updates from replacing the new station while it opens.
+			a.connectTakeLead()
+		}
 		a.pl.PlayRadio(name, tracks, feed)
 	})
 }
