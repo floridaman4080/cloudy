@@ -780,6 +780,7 @@ func Run() error {
 		recordWrites.finish(5 * time.Second)
 	}
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		a.connectStopDiscovery()
 		if a.connect.client != nil {
 			a.connect.client.Close()
 		}

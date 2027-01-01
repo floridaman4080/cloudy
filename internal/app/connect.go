@@ -42,6 +42,8 @@ type connectState struct {
 	client                                  connectClient
 	gen, request, loadGen                   int
 	main, name, link, status, mode, pending string
+	controller, lastRoom, skippedRoom       string
+	discoverTimer                           *time.Timer
 	code                                    *qr.Code
 	snap                                    connect.Snapshot
 	applying, holdingEnd                    bool
@@ -171,7 +173,7 @@ func (a *app) connectFinishRestore(found bool) {
 	room := r.restoreRoom
 	r.restoring, r.restoreRoom = false, nil
 	a.together.busy = ""
-	if found {
+	if found || (room != nil && r.name != "" && connectWaiting(room.Creator, room.Members, r.main)) {
 		// The ordinary session has only read the room. Discard that local
 		// attachment without ending the room on NetEase's servers.
 		a.together.s = newTogetherSession(r.main)
@@ -201,6 +203,7 @@ func (a *app) connectRestoreFailed(message string) {
 func (a *app) connectStop() {
 	r := &a.connect
 	c := r.client
+	a.connectStopDiscovery()
 	a.connectRollback()
 	*r = connectState{gen: r.gen + 1, open: r.open}
 	if a.pl.Playing() {
@@ -299,12 +302,13 @@ func (a *app) connectEvent(e connect.Event) {
 			r.status = "请在小号上确认登录"
 		}
 	case "CONTROLLER_SIGNED_IN":
-		var v struct{ Name, Session string }
+		var v struct{ Name, Session, Controller string }
 		if json.Unmarshal(e.Data, &v) != nil || r.pending != "login" {
 			return
 		}
 		r.code = nil
 		r.name, r.pending = v.Name, ""
+		r.controller = v.Controller
 		if r.name == "" {
 			r.name = "控制账号"
 		}
@@ -322,6 +326,7 @@ func (a *app) connectEvent(e connect.Event) {
 			r.pending, r.status = "", "小号已绑定，等待手机房间"
 			a.connectFinishRestore(false)
 		}
+		a.connectScheduleDiscovery()
 	case "NIM_CONNECTING":
 		if r.pending == "" || r.pending == "join" {
 			r.status = "正在连接实时消息…"
@@ -346,6 +351,12 @@ func (a *app) connectEvent(e connect.Event) {
 			r.pending, r.status = "", "正在恢复实时连接…"
 			a.connectFinishRestore(true)
 		}
+		if r.pending == "discover" {
+			r.pending = ""
+			r.request++
+		}
+		r.lastRoom = v.RoomID
+		a.connectStopDiscovery()
 		wasConnected := r.snap.Connected()
 		wasMainPresent := r.snap.MainPresent
 		wasNativeFM := r.snap.NativeFM()
@@ -542,6 +553,7 @@ func (a *app) connectEvent(e connect.Event) {
 				_ = r.client.Send(map[string]any{"action": "cancel-recovery"})
 			}
 		}
+		a.connectScheduleDiscovery()
 	case "ACTION_ERROR", "PROBE_ERROR":
 		var v struct {
 			ID      int
@@ -578,6 +590,8 @@ func (a *app) connectEvent(e connect.Event) {
 			a.pl.ResumeRadioFeed()
 		}
 		r.name = ""
+		r.controller = ""
+		a.connectStopDiscovery()
 		a.connectResetLead()
 	}
 }
@@ -607,7 +621,7 @@ func (a *app) connectConnectionLost() {
 func (a *app) connectJoin() {
 	r := &a.connect
 	link := strings.TrimSpace(r.link)
-	if r.client == nil || r.name == "" || r.pending != "" || r.snap.RoomPresent || link == "" || a.inTogether() {
+	if r.client == nil || r.name == "" || r.pending != "" || r.snap.RoomPresent || link == "" || a.inTogether() || a.together.busy != "" {
 		return
 	}
 	r.status = "正在加入手机房间…"
@@ -616,6 +630,7 @@ func (a *app) connectJoin() {
 
 func (a *app) connectLeave() {
 	if (a.connect.snap.RoomPresent || a.connect.mode == "sync") && a.connect.pending == "" {
+		a.connect.skippedRoom = a.connect.lastRoom
 		a.connect.status = "正在结束设备连接…"
 		a.connectSend("leave", map[string]any{"action": "leave"})
 	}

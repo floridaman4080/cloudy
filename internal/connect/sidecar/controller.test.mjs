@@ -191,8 +191,13 @@ test("the sidecar confirms playback, recovers the same room, and resets when joi
  assert.equal((await read("CONFIRMED")).id,5);
  send({action:"leave",id:6});
  assert.equal((await read("ROOM_ENDED")).recovering,false);
- joinRoom("second",7);
+ send({action:"join-room",id:7,room:"second",inviter:"3"});
+ assert.equal((await read("ACTION_ERROR")).id,7);
+ send({action:"join-room",id:8,room:"second",inviter:"1"});
  const joined=await read("JOIN_RESULT");
+ assert.equal(joined.roomId,"second");
+ assert.equal(joined.mainPresent,true);
+ assert.equal(joined.controllerPresent,true);
  assert.equal(joined.command.song,"1");
  assert.equal(joined.command.serverSeq,1);
  send({action:"stop"});

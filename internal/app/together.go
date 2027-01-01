@@ -274,7 +274,7 @@ func localKey(l together.Local) uint64 {
 // and copies its link to send. invite, if not "", is asked in at once.
 func (a *app) togetherCreate(tr *music.Track, invite string) {
 	t := &a.together
-	if a.connect.snap.RoomPresent {
+	if a.connect.snap.RoomPresent || a.connect.pending == "join" {
 		a.say("together", "请先结束跨设备连接")
 		return
 	}
@@ -434,7 +434,7 @@ func (a *app) togetherInvite(user string) {
 // togetherJoin comes into the room a shared link asks the listener to.
 func (a *app) togetherJoin(text string) {
 	t := &a.together
-	if a.connect.snap.RoomPresent {
+	if a.connect.snap.RoomPresent || a.connect.pending == "join" {
 		a.say("together", "请先结束跨设备连接")
 		return
 	}

@@ -18,6 +18,8 @@ import (
 // settings are the listener's choices, kept in settings.json in the user
 // data directory.
 type settings struct {
+	// ConnectAuto discovers the signed-in account's waiting Together room.
+	ConnectAuto bool `json:"connectAuto,omitempty"`
 	// Notch shows the quick player around the notch: the listener turns
 	// it on.
 	Notch bool `json:"notch"`

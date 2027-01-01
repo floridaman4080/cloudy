@@ -272,7 +272,7 @@ async function login(input){
  const id=String(account?.id??"");
  if(!/^\d+$/.test(id)||id===mainId){secrets.clear();state.clear();throw new Error("请使用不同于主账号的小号")}
  controller=id;
- out("CONTROLLER_SIGNED_IN",{name:account.name??"",session:secrets.get("cookies")??""});
+ out("CONTROLLER_SIGNED_IN",{name:account.name??"",controller:id,session:secrets.get("cookies")??""});
  const status=await together.status({});
  const summary=roomSummary(status);
  if(summary.roomPresent&&summary.mainPresent&&summary.controllerPresent&&(!input.expectedRoom||summary.roomId===input.expectedRoom)){
@@ -355,25 +355,39 @@ async function transfer(input){
  }
  out("TRANSFERRED",{id:input.id,...result});
 }
+async function joinInvitation(inv){
+ if(!controller)throw new Error("请先绑定小号");
+ if(String(inv.inviter)!==mainId)throw new Error("邀请必须来自已登录的手机主账号");
+ if(typeof inv.room!=="string"||!(/^[\w-]+$/).test(inv.room))throw new Error("手机房间无效");
+ if(room){
+  if(room!==inv.room)throw new Error("已连接一个手机房间");
+  const snapshot=await observe(false);
+  if(snapshot)out("JOIN_RESULT",snapshot);
+  return;
+ }
+ const s=await together.status({});
+ if(s.room&&s.room.id!==inv.room)throw new Error("请先让小号退出另一个一起听房间");
+ if(!s.room){
+  const check=await together.check({room:inv.room});
+  out("ROOM_CHECK",{joinable:check.joinable,type:check.type,status:check.status});
+  if(!check.joinable)throw new Error("无法加入房间，请确认手机仍在等待加入");
+  const joined=await together.accept({room:inv.room,inviter:mainId});
+  if(joined.id&&joined.id!==inv.room)throw new Error("邀请与手机房间不一致");
+ }
+ const confirmed=roomSummary(await together.status({}));
+ if(confirmed.roomId!==inv.room||confirmed.memberCount!==2||!confirmed.mainPresent||!confirmed.controllerPresent)
+  throw new Error("未确认主账号与小号进入同一房间");
+ await attachRoom(inv.room);
+}
 async function handle(input){
  switch(input.action){
   case "login":await login(input);break;
   case "join":{
-   if(room)throw new Error("已连接一个手机房间");
    const inv=await together.parse({text:await normalizeInvite(input.link)});
-   if(String(inv.inviter)!==mainId)throw new Error("邀请链接必须来自已登录的手机主账号");
-   const s=await together.status({});
-   if(s.room&&s.room.id!==inv.room)throw new Error("请先让小号退出另一个一起听房间");
-   const check=await together.check({room:inv.room});
-   out("ROOM_CHECK",{joinable:check.joinable,type:check.type,status:check.status});
-   if(!s.room){
-    if(!check.joinable)throw new Error("无法加入房间，请重新分享邀请链接");
-    const joined=await together.accept({room:inv.room,inviter:mainId});
-    if(joined.id&&joined.id!==inv.room)throw new Error("邀请与手机房间不一致");
-   }
-   await attachRoom(inv.room);
+   await joinInvitation(inv);
    break;
   }
+  case "join-room":await joinInvitation({room:input.room,inviter:input.inviter});break;
   case "connect":await connectNim();break;
   case "cancel-recovery":recoveringRoom=undefined;break;
   case "transfer":await transfer(input);break;

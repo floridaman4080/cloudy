@@ -702,10 +702,12 @@ func TestConnectDevicePanelFrames(t *testing.T) {
 	for _, scene := range []struct {
 		name                                 string
 		dark, nowPlaying, room, disconnected bool
+		waiting                              bool
 		restoring, restoreFailed             bool
 		width                                int
 	}{
 		{name: "light", room: true, width: 1280},
+		{name: "waiting-auto", waiting: true, width: 900},
 		{name: "dark-narrow", dark: true, room: true, width: 900},
 		{name: "now-playing-reconnect", dark: true, nowPlaying: true, room: true, disconnected: true, width: 1100},
 		{name: "signed-out", width: 900},
@@ -721,11 +723,16 @@ func TestConnectDevicePanelFrames(t *testing.T) {
 			if scene.nowPlaying {
 				a.pl.Cue([]music.Track{{Source: music.NetEase, ID: "1", Name: "播放中的歌曲", Duration: 180000}})
 			}
-			if scene.room {
+			if scene.room || scene.waiting {
 				connectTestRoom(a)
 				a.connect.mode = "sync"
 				a.connect.snap.Command.Progress = 38000
 				a.profile = &music.Account{ID: "1", Name: "测试账号"}
+				if scene.waiting {
+					a.connect.mode = ""
+					a.connect.snap = connect.Snapshot{}
+					a.settings.ConnectAuto = true
+				}
 				if scene.disconnected {
 					a.connect.snap.NIMConnected = false
 					a.connect.status = "连接暂时中断，正在重试"

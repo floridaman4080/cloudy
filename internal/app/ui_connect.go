@@ -59,13 +59,21 @@ func (a *app) connectDialog() {
 					when(func() bool { return r.snap.RoomPresent }, func() {
 						a.connectModesPanel(ink)
 					}, func() {
-						ui.Text("在手机主账号中发起一起听，再粘贴邀请链接。").Style(s.FontSize(12.5), s.TextColor(ink.muted), s.LineHeight(1.4))
+						ui.Text("在手机主账号中发起一起听，Cloudy 即可查找房间。").Style(s.FontSize(12.5), s.TextColor(ink.muted), s.LineHeight(1.4))
+						primaryButton("一键连接手机", iconLink).Disabled(now(func() bool {
+							return !a.connectCanDiscover()
+						})).OnClick(func() { a.connectDiscover(false) })
+						ui.Text("也可以粘贴邀请链接连接").Style(s.FontSize(12.5), s.TextColor(ink.muted))
 						in := ui.TextInputBase(a.typed(func() *string { return &r.link })).Placeholder("粘贴一起听邀请链接")
 						in.OnSubmit(a.connectJoin)
 						in.Label("手机一起听邀请链接").Style(s.Height(36), s.PaddingX(12), s.Background(ink.hover), s.Radius(8))
-						primaryButton("连接手机", iconLink).Disabled(now(func() bool {
+						primaryButton("使用邀请链接连接", iconLink).Disabled(now(func() bool {
 							return strings.TrimSpace(r.link) == "" || r.pending != ""
 						})).OnClick(a.connectJoin)
+					})
+					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+						ui.Text("自动连接手机").Style(s.Grow(1), s.FontSize(13))
+						settingSwitch(&a.settings.ConnectAuto, a.connectAutoChanged).Label("自动连接手机")
 					})
 					ui.Row().Style(s.Gap(8)).Children(func() {
 						when(func() bool { return r.snap.RoomPresent || r.mode == "sync" }, func() {
