@@ -92,7 +92,7 @@ func TestConnectNativeFMAdoptsRoomQueue(t *testing.T) {
 	a.connect.snap.ListMode, a.connect.snap.FMOwner = "FM", "phone-main"
 	a.connect.snap.Command.Playing = false
 	a.connectUseRoomFM()
-	a.connectApply(tracks, *a.connect.snap.Command)
+	a.connectApply(tracks, *a.connect.snap.Command, false)
 	if !a.pl.RoomRadio() || a.pl.Radio() != fmRadio(music.FMExplore) || len(a.pl.Queue()) != 3 || requests != 1 {
 		t.Fatalf("native FM was replaced or fetched again: %q %d %d", a.pl.Radio(), len(a.pl.Queue()), requests)
 	}
@@ -103,6 +103,36 @@ func TestConnectNativeFMAdoptsRoomQueue(t *testing.T) {
 	a.connectSendNativeFM("sync-transfer", a.connectTransfer())
 	if len(c.calls) != 1 || c.calls[0]["nativeFM"] != true {
 		t.Fatalf("playback would overwrite native mode: %v", c.calls)
+	}
+}
+
+// The controller's progress acknowledgement after native FM initialization
+// must not seek the local decoder while it adopts the room's expanded list.
+func TestConnectNativeFMQueueAdoptionAvoidsUnnecessarySeek(t *testing.T) {
+	a := newTestApp()
+	tracks := []music.Track{privateSong("1", "一"), privateSong("2", "二"), privateSong("3", "三")}
+	a.pl.Cue(tracks[:2])
+	a.pl.Hold(10 * time.Second)
+	connectTestRoom(a)
+	a.connect.mode = "sync"
+	a.connect.snap.ListMode, a.connect.snap.FMOwner = "FM", "phone-main"
+	a.pl.UseRoomRadio(fmRadio(music.FMExplore), func(func([]music.Track)) {})
+	ack := &connect.Playback{Song: "1", Type: music.RoomProgress, Actor: "controller", ServerSeq: 2, Progress: 9500}
+	a.connect.snap.Command = ack
+	a.connectLoaded("1", []string{"1", "2", "3"}, tracks, "sync", nil)
+	if a.pl.Position() != 10*time.Second || len(a.pl.Queue()) != 3 {
+		t.Fatalf("room queue changed a playing song's nearby position: %s, queue %v", a.pl.Position(), a.pl.Queue())
+	}
+	ack.ServerSeq++
+	a.connectFollow(*ack, true)
+	if a.pl.Position() != 10*time.Second {
+		t.Fatalf("controller's own acknowledgement sought: %s", a.pl.Position())
+	}
+	phone := *ack
+	phone.Actor, phone.ServerSeq, phone.Progress = "phone-main", 4, 9700
+	a.connectFollow(phone, false)
+	if a.pl.Position() != 9700*time.Millisecond {
+		t.Fatalf("explicit phone seek was lost: %s", a.pl.Position())
 	}
 }
 

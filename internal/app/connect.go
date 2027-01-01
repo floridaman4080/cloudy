@@ -705,7 +705,10 @@ func (a *app) connectFollow(p connect.Playback, fresh bool) {
 		r.loadSong, r.loadQueue = "", nil
 		r.lastApplied = p.ServerSeq
 		r.applying = true
-		if p.Type == "PROGRESS" || drift || p.Playing && !a.pl.Playing() {
+		// The controller also reports progress to confirm Cloudy's own
+		// transfers. A native FM acknowledgement is not a remote seek.
+		explicitSeek := p.Type == "PROGRESS" && (!r.snap.NativeFM() || p.Actor == "phone-main")
+		if explicitSeek || drift || p.Playing && !a.pl.Playing() {
 			a.pl.SetPlayingAt(time.Duration(pos)*time.Millisecond, p.Playing)
 		} else {
 			a.pl.SetPlaying(p.Playing)
@@ -811,13 +814,17 @@ func (a *app) connectLoaded(song string, ids []string, tracks []music.Track, pur
 		prev, hadSession := a.pl.Session()
 		r.handoff = &connectHandoff{song: song, previous: prev, hadSession: hadSession, wasPlaying: a.pl.Playing()}
 		p.Playing = false
-		a.connectApply(ordered, p)
+		a.connectApply(ordered, p, true)
 		r.handoff.choice = a.pl.Choice()
 		a.connectLocalReady()
 	} else if purpose == "sync" && r.mode == "sync" && r.pending == "" {
+		// Native FM may prepend a whole batch after a controller command.
+		// Keep the playing decoder and position unless the phone actually
+		// sought, or the playback is far enough apart to need correction.
+		exact := !r.snap.NativeFM() || (p.Type == "PROGRESS" && p.Actor == "phone-main" && p.ServerSeq > r.lastApplied)
 		r.lastApplied = p.ServerSeq
 		r.syncTarget = p.Song
-		a.connectApply(ordered, p)
+		a.connectApply(ordered, p, exact)
 		r.syncChoice = a.pl.Choice()
 		if !a.pl.Loading() {
 			r.syncTarget = ""
@@ -855,7 +862,7 @@ func (a *app) connectLocalReady() {
 	a.connectSend("local-pause", map[string]any{"action": "pause", "song": h.song})
 }
 
-func (a *app) connectApply(tracks []music.Track, p connect.Playback) {
+func (a *app) connectApply(tracks []music.Track, p connect.Playback, exact bool) {
 	r := &a.connect
 	start := slices.IndexFunc(tracks, func(t music.Track) bool { return t.ID == p.Song })
 	if start < 0 {
@@ -898,7 +905,12 @@ func (a *app) connectApply(tracks []music.Track, p connect.Playback) {
 		a.pl.Share(tracks, order, playerMode(r.snap.Mode), start, pos, p.Playing)
 	}
 	if same {
-		a.pl.SetPlayingAt(pos, p.Playing)
+		drift := abs64(a.pl.Position().Milliseconds()-pos.Milliseconds()) > 1400
+		if exact || drift || p.Playing && !a.pl.Playing() {
+			a.pl.SetPlayingAt(pos, p.Playing)
+		} else {
+			a.pl.SetPlaying(p.Playing)
+		}
 	}
 	r.applying = false
 	a.connectRememberLocal()
