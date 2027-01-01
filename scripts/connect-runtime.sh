@@ -11,6 +11,7 @@ trap 'rm -rf -- "$work"' EXIT
 runtime="$work/connect-runtime"
 mkdir "$runtime"
 cp "$sidecar/controller.mjs" "$sidecar/package.json" "$sidecar/package-lock.json" "$runtime/"
+cp "$root/internal/plugin/netease_native_fm.js" "$runtime/"
 cp -R "$sidecar/nim-runtime" "$runtime/"
 unzip -p "$root/internal/app/bundled/netease.zip" index.js > "$runtime/index.js"
 unzip -p "$root/internal/app/bundled/netease.zip" LICENSE > "$runtime/LICENSE-netease.txt"

@@ -7,6 +7,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/nya-owo/cloudy/internal/connecthub"
 	"rsc.io/qr"
 )
 
@@ -30,17 +31,42 @@ func (a *app) connectDialog() {
 				return ""
 			}), func() { r.open = false })
 			ui.Column().Style(s.Padding(0, 28, 22, 28), s.Gap(12)).Children(func() {
-				connectDevice(ink, iconMonitor, "本机 Cloudy", func() string {
-					if r.mode == "phone" {
-						return "待机"
-					}
-					if a.pl.Playing() {
-						return "播放中"
-					}
-					return "可用"
-				}, func() bool { return r.mode != "phone" })
+				when(func() bool { return r.hub }, func() {
+					ui.Text(now(func() string {
+						if r.hubOnline {
+							return "公司中枢 · 在线"
+						}
+						return "公司中枢 · 正在连接"
+					})).Style(s.FontWeight(600), s.FontSize(13))
+					each(func() []connecthub.DeviceStatus { return r.hubDevices }, func(_ int, d *connecthub.DeviceStatus) {
+						connectDevice(ink, iconMonitor, d.Name, func() string {
+							if !d.Online {
+								return "离线"
+							}
+							if d.Sync {
+								return "在线 · 同步"
+							}
+							return "在线 · 待机"
+						}, func() bool { return d.Online && d.Sync })
+					})
+				}, func() {
+					connectDevice(ink, iconMonitor, "本机 Cloudy", func() string {
+						if r.mode == "phone" {
+							return "待机"
+						}
+						if a.pl.Playing() {
+							return "播放中"
+						}
+						return "可用"
+					}, func() bool { return r.mode != "phone" })
+				})
 				connectDevice(ink, iconPhone, "手机网易云音乐", func() string {
 					switch {
+					case r.hub && !r.snap.HubPhoneConnected:
+						if r.snap.HubPhoneRoom {
+							return "恢复连接中"
+						}
+						return "未连接"
 					case r.snap.Connected():
 						if r.snap.Command == nil {
 							return "等待手机播放"
@@ -51,13 +77,15 @@ func (a *app) connectDialog() {
 					default:
 						return "未连接"
 					}
-				}, func() bool { return r.snap.Connected() && (r.mode == "phone" || r.mode == "sync") })
+				}, func() bool {
+					return r.snap.Connected() && (!r.hub || r.snap.HubPhoneConnected) && (r.mode == "phone" || r.mode == "sync")
+				})
 
 				when(func() bool { return r.name == "" || r.restoring }, func() {
 					a.connectLoginPanel(ink)
 				}, func() {
 					when(func() bool { return r.snap.RoomPresent }, func() {
-						a.connectModesPanel(ink)
+						when(func() bool { return r.hub }, func() { a.connectHubPanel(ink) }, func() { a.connectModesPanel(ink) })
 					}, func() {
 						ui.Text("在手机主账号中发起一起听，Cloudy 即可查找房间。").Style(s.FontSize(12.5), s.TextColor(ink.muted), s.LineHeight(1.4))
 						primaryButton("一键连接手机", iconLink).Disabled(now(func() bool {
@@ -71,20 +99,49 @@ func (a *app) connectDialog() {
 							return strings.TrimSpace(r.link) == "" || r.pending != ""
 						})).OnClick(a.connectJoin)
 					})
-					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-						ui.Text("自动连接手机").Style(s.Grow(1), s.FontSize(13))
-						settingSwitch(&a.settings.ConnectAuto, a.connectAutoChanged).Label("自动连接手机")
+					when(func() bool { return !r.hub }, func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.Text("自动连接手机").Style(s.Grow(1), s.FontSize(13))
+							settingSwitch(&a.settings.ConnectAuto, a.connectAutoChanged).Label("自动连接手机")
+						})
 					})
 					ui.Row().Style(s.Gap(8)).Children(func() {
 						when(func() bool { return r.snap.RoomPresent || r.mode == "sync" }, func() {
-							softPill(iconX, "结束设备连接", ink.text).Label("结束设备连接").
+							label := now(func() string {
+								if r.hub {
+									return "结束三端房间"
+								}
+								return "结束设备连接"
+							})
+							softPill(iconX, label, ink.text).Label(label).
 								Disabled(now(func() bool { return r.pending != "" })).OnClick(a.connectLeave)
 						})
-						softPill(nil, "解绑小号", ink.text).Label("解绑小号").OnClick(a.connectForget)
+						when(func() bool { return !r.hub }, func() { softPill(nil, "解绑小号", ink.text).Label("解绑小号").OnClick(a.connectForget) })
 					})
 				})
 			})
 		})
+	})
+}
+
+func (a *app) connectHubPanel(ink paneInk) {
+	r := &a.connect
+	when(func() bool { return !r.snap.HubPhoneRoom }, func() {
+		ui.Text("手机离线，两台电脑继续共享播放。在手机发起一起听后可重新连接。").Style(s.FontSize(12.5), s.TextColor(ink.muted), s.LineHeight(1.4))
+		primaryButton("重新连接手机", iconLink).Disabled(now(func() bool { return !a.connectCanDiscover() })).OnClick(func() { a.connectDiscover(false) })
+	})
+	primaryButton(now(func() string {
+		if r.hubSelected {
+			return "退出本机同步"
+		}
+		return "加入三端同步"
+	}), iconLink).
+		Disabled(now(func() bool { return !r.hubOnline || r.pending != "" })).OnClick(a.connectHubSelect)
+	ui.Row().Style(s.Gap(8)).Children(func() {
+		disabled := now(func() bool { return !a.connectReady() || !r.hubSelected })
+		softPill(iconPlay, "同步播放", ink.text).Disabled(disabled).OnClick(func() { a.connectPhoneAction("play") })
+		softPill(iconPause, "同步暂停", ink.text).Disabled(disabled).OnClick(func() { a.connectPhoneAction("pause") })
+		softPill(iconNext, "下一首", ink.text).Disabled(disabled).OnClick(func() { a.connectPhoneAction("next") })
 	})
 }
 

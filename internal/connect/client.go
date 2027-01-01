@@ -33,6 +33,9 @@ type Playback struct {
 }
 
 type Snapshot struct {
+	HubShared                bool      `json:"hubShared,omitempty"`
+	HubPhoneConnected        bool      `json:"hubPhoneConnected,omitempty"`
+	HubPhoneRoom             bool      `json:"hubPhoneRoom,omitempty"`
 	RoomID                   string    `json:"roomId"`
 	Status                   string    `json:"status"`
 	RoomPresent              bool      `json:"roomPresent"`
@@ -51,6 +54,9 @@ type Snapshot struct {
 }
 
 func (s Snapshot) Connected() bool {
+	if s.HubShared {
+		return s.RoomPresent && s.Command != nil
+	}
 	return s.NIMConnected && s.RoomPresent && s.MainPresent && s.ControllerPresent && s.Status == "CONNECTED"
 }
 

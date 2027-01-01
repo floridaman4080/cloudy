@@ -13,6 +13,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/nya-owo/cloudy/internal/connect"
+	"github.com/nya-owo/cloudy/internal/connecthub"
 	"github.com/nya-owo/cloudy/internal/music"
 	"github.com/nya-owo/cloudy/internal/together"
 )
@@ -723,6 +724,55 @@ func TestConnectDevicePanelInput(t *testing.T) {
 	}
 }
 
+// A controller command from the other computer follows on this desktop too;
+// ending a song reports to the hub instead of advancing a second decoder.
+func TestConnectHubFollowsDesktop(t *testing.T) {
+	a := newTestApp()
+	tracks := []music.Track{privateSong("1", "一"), privateSong("2", "二"), privateSong("3", "三")}
+	a.pl.Share(tracks, nil, playerMode(music.RoomOrderLoop), 0, 0, false)
+	c := connectTestRoom(a)
+	a.connect.hub, a.connect.hubSelected, a.connect.hubOnline = true, true, true
+	a.connect.mode = "sync"
+	a.connect.snap.RoomID = "room"
+	snapshot := a.connect.snap
+	snapshot.HubShared, snapshot.HubPhoneConnected, snapshot.HubPhoneRoom = true, true, true
+	snapshot.Command = &connect.Playback{Song: "1", Progress: 8000, Playing: false, Type: "PROGRESS", Actor: "controller", ServerSeq: 2}
+	connectTestEvent(t, a, "HTTP_OBSERVED", snapshot)
+	if a.pl.Position() != 8*time.Second || a.pl.Playing() {
+		t.Fatalf("desktop control not followed: %s", a.pl.Position())
+	}
+	if !a.connectHoldAfterSong() || len(c.calls) != 1 || c.calls[0]["action"] != "ended" || c.calls[0]["hubSeq"] != int64(2) {
+		t.Fatalf("local decoder attempted independent end: %v", c.calls)
+	}
+}
+
+// Exiting the shared group only pauses this PC and informs the hub.
+func TestConnectHubDevicePanel(t *testing.T) {
+	a := newTestApp()
+	c := connectTestRoom(a)
+	a.connect.hub, a.connect.hubOnline, a.connect.hubSelected = true, true, true
+	a.connect.mode = "sync"
+	a.connect.hubDevices = []connecthub.DeviceStatus{{ID: "company", Name: "公司电脑", Online: true, Sync: true}, {ID: "home", Name: "家里电脑", Online: true, Sync: true}}
+	a.connect.snap.HubShared, a.connect.snap.HubPhoneConnected, a.connect.snap.HubPhoneRoom = true, true, true
+	available := connectAvailable
+	connectAvailable = func() bool { return true }
+	defer func() { connectAvailable = available }()
+	a.motion = motionOff
+	tt := ui.NewTester(a.view, 1100, 620)
+	tt.Frame()
+	if err := tt.Click("跨设备播放"); err != nil {
+		t.Fatal(err)
+	}
+	settle(tt)
+	if err := tt.Click("退出本机同步"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.connect.hubSelected || a.connect.mode != "" || len(c.calls) != 1 || c.calls[0]["action"] != "hub-select" || c.calls[0]["sync"] != false {
+		t.Fatalf("wrong device action: %+v", c.calls)
+	}
+}
+
 // The device panel is captured in its main visual states for review.
 func TestConnectDevicePanelFrames(t *testing.T) {
 	dir := os.Getenv("NM_FRAMES")
@@ -734,6 +784,7 @@ func TestConnectDevicePanelFrames(t *testing.T) {
 		dark, nowPlaying, room, disconnected bool
 		waiting                              bool
 		restoring, restoreFailed             bool
+		hub, hubOffline                      bool
 		width                                int
 	}{
 		{name: "light", room: true, width: 1280},
@@ -743,6 +794,9 @@ func TestConnectDevicePanelFrames(t *testing.T) {
 		{name: "signed-out", width: 900},
 		{name: "restart-restoring", restoring: true, width: 900},
 		{name: "restart-retry-dark", dark: true, restoring: true, restoreFailed: true, width: 900},
+		{name: "hub-light", room: true, hub: true, width: 1100},
+		{name: "hub-dark-offline", room: true, hub: true, hubOffline: true, dark: true, width: 900},
+		{name: "hub-now-playing", room: true, hub: true, dark: true, nowPlaying: true, width: 1100},
 	} {
 		t.Run(scene.name, func(t *testing.T) {
 			a := newTestApp()
@@ -775,6 +829,12 @@ func TestConnectDevicePanelFrames(t *testing.T) {
 				if scene.restoreFailed {
 					a.connect.pending, a.connect.status = "", "小号登录已失效，请重新连接小号"
 				}
+			}
+			if scene.hub {
+				a.connect.hub, a.connect.hubOnline, a.connect.hubSelected = true, true, true
+				a.connect.hubDevices = []connecthub.DeviceStatus{{ID: "company", Name: "公司电脑", Online: true, Sync: true}, {ID: "home", Name: "家里电脑", Online: true, Sync: true}}
+				a.connect.snap.HubShared = true
+				a.connect.snap.HubPhoneConnected, a.connect.snap.HubPhoneRoom = !scene.hubOffline, !scene.hubOffline
 			}
 			a.connect.open = true
 			tt := ui.NewTester(a.view, float32(scene.width), 580)

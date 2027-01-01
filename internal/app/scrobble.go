@@ -73,6 +73,10 @@ func scrobbleSend(f func()) {
 
 // scrobbling reports whether the account's source is to be told of t.
 func (a *app) scrobbling(t *music.Track) bool {
+	if !a.connectHubReportsListen() {
+		// The phone reports a shared play, or one desktop does during room loss.
+		return false
+	}
 	return scrobbleWorks && a.scrobbleOn() && a.profile != nil && t != nil && t.Source == accountSource() && !t.IsEpisode() && accountExtensions().Scrobble != nil
 }
 

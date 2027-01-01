@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nya-owo/cloudy/internal/connect"
+	"github.com/nya-owo/cloudy/internal/connecthub"
 	"github.com/nya-owo/cloudy/internal/music"
 	"github.com/nya-owo/cloudy/internal/player"
 	"github.com/nya-owo/cloudy/internal/plugin"
@@ -38,6 +39,8 @@ type connectEndWait struct {
 const connectEndGrace = 4 * time.Second
 
 type connectState struct {
+	hub, hubOnline, hubSelected, hubForce   bool
+	hubDevices                              []connecthub.DeviceStatus
 	open                                    bool
 	client                                  connectClient
 	gen, request, loadGen                   int
@@ -66,7 +69,10 @@ type connectState struct {
 }
 
 var connectSecrets plugin.Secrets = pluginSecrets{systemSecrets{}}
-var connectAvailable = connect.Available
+var connectAvailable = func() bool {
+	config, _ := connecthub.LocalConfig()
+	return config != nil || connect.Available()
+}
 var startConnectClient = func(deliver func(connect.Event)) (connectClient, error) { return connect.Start(deliver) }
 
 func (a *app) connectKey() string { return "cloudy/connect/controller/" + a.connect.main }
@@ -80,7 +86,7 @@ func (a *app) connectPreferenceKey() string { return "cloudy/connect/playback/" 
 
 func (a *app) connectSaveMode() {
 	r := &a.connect
-	if isolatedProfile || r.main == "" || r.snap.RoomID == "" {
+	if r.hub || isolatedProfile || r.main == "" || r.snap.RoomID == "" {
 		return
 	}
 	b, _ := json.Marshal(connectPreference{Room: r.snap.RoomID, Mode: r.mode})
@@ -124,6 +130,14 @@ func (a *app) connectStart() {
 
 func (a *app) connectStartWithSession(session []byte, automatic bool) {
 	r := &a.connect
+	hubConfig, hubErr := connecthub.LocalConfig()
+	if isolatedProfile {
+		hubConfig, hubErr = nil, nil
+	}
+	if hubConfig != nil && hubErr != nil {
+		r.hub, r.status = true, hubErr.Error()
+		return
+	}
 	switch {
 	case r.client != nil:
 		return
@@ -139,23 +153,37 @@ func (a *app) connectStartWithSession(session []byte, automatic bool) {
 		r.main = a.profile.ID
 		r.gen++
 		gen := r.gen
-		c, err := startConnectClient(func(e connect.Event) {
+		deliver := func(e connect.Event) {
 			a.post(func() {
 				if a.connect.gen == gen {
 					a.connectEvent(e)
 				}
 			})
-		})
+		}
+		var c connectClient
+		var err error
+		if hubConfig != nil {
+			r.hub, r.hubSelected, r.mode = true, true, "sync"
+			c = connecthub.NewClient(*hubConfig, deliver)
+		} else {
+			c, err = startConnectClient(deliver)
+		}
 		if err != nil {
 			r.status = "无法启动跨设备控制进程"
 			return
 		}
 		r.client = c
 		r.status = "正在连接小号…"
-		if session == nil && !isolatedProfile {
+		if session == nil && !isolatedProfile && !r.hub {
 			session, _ = connectSecrets.Get(a.connectKey())
 		}
 		input := map[string]any{"action": "login", "mainId": r.main, "session": string(session), "restoreOnly": automatic}
+		if r.hub {
+			input["hubSync"] = true
+			if p := a.plugins.installed["netease"]; p != nil {
+				input["primaryKey"] = p.SecretKey("cookies")
+			}
+		}
 		if r.restoring {
 			r.status = "正在恢复跨设备连接…"
 			if r.restoreRoom != nil {
@@ -229,6 +257,20 @@ func (a *app) connectForget() {
 func (a *app) connectSend(purpose string, v map[string]any) bool {
 	if action, _ := v["action"].(string); action == "transfer" || action == "queue" {
 		if a.connectWantsNativeFM() {
+			if a.connect.hub {
+				queue, _ := v["queue"].([]string)
+				order, _ := v["random"].([]string)
+				song, _ := v["song"].(string)
+				if len(order) == len(queue) && slices.Contains(order, song) {
+					queue = order
+				}
+				v["queue"], v["random"], v["mode"], v["hubNativeFM"] = queue, queue, music.RoomOrderLoop, true
+				if !a.pl.RoomRadio() {
+					v["nativeForceList"] = true
+				}
+				v["observedAt"], v["duration"] = time.Now().UnixMilli(), a.pl.Duration().Milliseconds()
+				return a.connectSendRaw(purpose, v)
+			}
 			return a.connectSendNativeFM(purpose, v)
 		}
 		if !isPersonalFM(a.pl.Radio()) && a.connect.snap.ListMode == "FM" {
@@ -243,6 +285,9 @@ func (a *app) connectSendRaw(purpose string, v map[string]any) bool {
 	r.request++
 	r.pending = purpose
 	v["id"] = r.request
+	if r.hub && r.snap.Command != nil {
+		v["hubRoom"], v["hubSong"], v["hubSeq"] = r.snap.RoomID, r.snap.Command.Song, r.snap.Command.ServerSeq
+	}
 	if r.client == nil {
 		a.connectFail("控制进程未连接")
 		return false
@@ -291,6 +336,24 @@ func (a *app) connectFail(message string) {
 func (a *app) connectEvent(e connect.Event) {
 	r := &a.connect
 	switch e.Kind {
+	case "HUB_ONLINE":
+		r.hubOnline, r.pending, r.status = true, "login", "正在连接公司中枢…"
+	case "HUB_OFFLINE", "HUB_CONTROLLER_OFFLINE":
+		r.hubOnline = e.Kind != "HUB_OFFLINE"
+		r.status = "中枢连接暂时中断，正在自动重连"
+		r.pending, r.name, r.code = "login", "", nil
+		r.snap, r.lastApplied = connect.Snapshot{}, 0
+		r.loadGen++
+		r.loadSong, r.loadQueue, r.syncTarget = "", nil, ""
+		a.connectResetLead()
+		a.connectStopDiscovery()
+	case "HUB_STATUS":
+		_ = json.Unmarshal(e.Data, &r.hubDevices)
+	case "HUB_REBASE":
+		r.snap, r.lastApplied = connect.Snapshot{}, 0
+		r.loadGen++
+		r.loadSong, r.loadQueue, r.syncTarget = "", nil, ""
+		r.hubForce = true
 	case "QR":
 		var v struct{ URL string }
 		if json.Unmarshal(e.Data, &v) == nil && r.pending == "login" && v.URL != "" {
@@ -313,6 +376,12 @@ func (a *app) connectEvent(e connect.Event) {
 			r.name = "控制账号"
 		}
 		r.status = "小号已绑定"
+		if r.hub {
+			r.status = "公司中枢已连接"
+			if r.hubSelected {
+				r.mode = "sync"
+			}
+		}
 		if r.restoring {
 			r.pending, r.status = "restore", "正在查找已有手机房间…"
 		}
@@ -360,7 +429,7 @@ func (a *app) connectEvent(e connect.Event) {
 		wasConnected := r.snap.Connected()
 		wasMainPresent := r.snap.MainPresent
 		wasNativeFM := r.snap.NativeFM()
-		if old := r.snap.Command; old != nil && (v.Command == nil || v.Command.ServerSeq <= old.ServerSeq) {
+		if old := r.snap.Command; old != nil && (v.Command == nil || v.Command.ServerSeq < old.ServerSeq || !r.hub && v.Command.ServerSeq == old.ServerSeq) {
 			v.Command = old
 		}
 		r.snap = v
@@ -404,9 +473,11 @@ func (a *app) connectEvent(e connect.Event) {
 				r.syncRetryAt = time.Time{}
 			}
 			a.connectLeadObserve(v.Command)
-		} else if r.mode == "sync" && r.pending == "" && v.Command != nil && (!wasConnected || v.Command.Actor == "phone-main" ||
+		} else if r.mode == "sync" && r.pending == "" && v.Command != nil && (r.hub || !wasConnected || v.Command.Actor == "phone-main" ||
 			v.NativeFM() && !a.pl.Loading() && (a.pl.RoomRadio() || a.pl.Current() != nil && a.pl.Current().ID == v.Command.Song)) {
-			a.connectFollow(*v.Command, !wasConnected)
+			fresh := !wasConnected || r.hubForce
+			r.hubForce = false
+			a.connectFollow(*v.Command, fresh)
 		} else if !wasConnected && r.mode == "phone" {
 			a.connectNoteLocal()
 		}
@@ -424,7 +495,7 @@ func (a *app) connectEvent(e connect.Event) {
 			return
 		}
 		r.snap.Command = &p
-		if r.mode == "sync" && r.pending == "" && r.snap.Connected() && p.Actor == "phone-main" {
+		if r.mode == "sync" && r.pending == "" && r.snap.Connected() && (r.hub || p.Actor == "phone-main") {
 			if r.syncLead {
 				a.connectLeadObserve(&p)
 			} else {
@@ -531,6 +602,13 @@ func (a *app) connectEvent(e connect.Event) {
 	case "ROOM_ENDED":
 		var v struct{ Recovering bool }
 		_ = json.Unmarshal(e.Data, &v)
+		if r.hub {
+			r.snap, r.lastApplied = connect.Snapshot{}, 0
+			a.connectFail("手机房间暂不可用，中枢等待恢复")
+			a.connectResetLead()
+			a.connectScheduleDiscovery()
+			return
+		}
 		if r.restoring {
 			a.connectRestoreFailed("手机房间暂不可用，请重新连接小号")
 			return
@@ -559,7 +637,7 @@ func (a *app) connectEvent(e connect.Event) {
 			ID      int
 			Message string
 		}
-		if json.Unmarshal(e.Data, &v) == nil && (e.Kind == "PROBE_ERROR" || (v.ID == r.request && r.pending != "")) {
+		if json.Unmarshal(e.Data, &v) == nil && (e.Kind == "PROBE_ERROR" || (v.ID == r.request && r.pending != "") || r.hub && r.pending == "login") {
 			if r.restoring {
 				a.connectRestoreFailed(v.Message)
 				return
@@ -567,6 +645,9 @@ func (a *app) connectEvent(e connect.Event) {
 			publishing := r.pending == "sync-publish"
 			radioQueue := r.pending == "sync-radio-queue"
 			a.connectFail(v.Message)
+			if r.hub {
+				r.hubForce = true
+			}
 			r.code = nil
 			if publishing && r.syncLead {
 				r.syncDirty = true
@@ -603,6 +684,10 @@ func (a *app) connectInterrupted() {
 
 func (a *app) connectConnectionLost() {
 	r := &a.connect
+	if r.hub {
+		r.status = "手机连接暂时中断，中枢正在恢复"
+		return
+	}
 	if r.pending == "local-load" {
 		a.connectFail("实时连接中断，切换已取消")
 		return
@@ -621,7 +706,7 @@ func (a *app) connectConnectionLost() {
 func (a *app) connectJoin() {
 	r := &a.connect
 	link := strings.TrimSpace(r.link)
-	if r.client == nil || r.name == "" || r.pending != "" || r.snap.RoomPresent || link == "" || a.inTogether() || a.together.busy != "" {
+	if r.client == nil || r.name == "" || r.pending != "" || a.connectPhoneRoom() || link == "" || a.inTogether() || a.together.busy != "" {
 		return
 	}
 	r.status = "正在加入手机房间…"
@@ -991,6 +1076,9 @@ func (a *app) connectReady() bool {
 
 func (a *app) connectSwitch(mode string) {
 	r := &a.connect
+	if r.hub {
+		return
+	}
 	if !a.connectReady() || mode == r.mode {
 		return
 	}
@@ -1062,6 +1150,9 @@ func (a *app) connectResetLead() {
 
 func (a *app) connectTakeLead() {
 	r := &a.connect
+	if r.hub {
+		return
+	}
 	if !r.syncLead {
 		r.loadGen++
 		r.loadSong, r.loadQueue, r.syncTarget = "", nil, ""
@@ -1130,6 +1221,13 @@ func connectLocalChanged(l together.Local, old togetherTold) bool {
 // phone app is closed it can leave the room connected without doing so.
 func (a *app) connectHoldAfterSong() bool {
 	r := &a.connect
+	if r.hub && r.mode == "sync" {
+		if cur := a.pl.Current(); r.client != nil && r.snap.Command != nil && cur != nil && cur.ID == r.snap.Command.Song {
+			_ = r.client.Send(map[string]any{"action": "ended", "hubRoom": r.snap.RoomID, "hubSong": cur.ID, "hubSeq": r.snap.Command.ServerSeq})
+		}
+		r.holdingEnd = true
+		return true
+	}
 	if r.mode != "sync" || r.syncLead {
 		return false
 	}
@@ -1194,6 +1292,9 @@ func (a *app) connectNoteLocal() {
 		a.connectLocalReady()
 		return
 	}
+	if r.hub && (r.mode != "sync" || !r.snap.Connected() || r.snap.Command == nil) {
+		return
+	}
 	if r.mode == "sync" && !a.pl.Loading() && r.syncTarget == "" {
 		l := a.togetherLocal()
 		changed := l.Song != "" && connectLocalChanged(l, r.local)
@@ -1219,6 +1320,7 @@ func (a *app) connectNoteLocal() {
 			cur := a.pl.Current()
 			if cur == nil || cur.ID != target || a.pl.Err() != "" {
 				r.mode, r.status = "local", "本机无法播放手机曲目，已停止同步"
+				a.connectHubDetach()
 				a.connectSaveMode()
 			}
 			a.connectRememberLocal()
@@ -1257,6 +1359,7 @@ func (a *app) connectNoteLocal() {
 			a.connectSend("sync-transfer", v)
 		} else {
 			r.mode, r.status = "local", "当前队列无法同步，已回到本机播放"
+			a.connectHubDetach()
 			a.connectSaveMode()
 		}
 		return

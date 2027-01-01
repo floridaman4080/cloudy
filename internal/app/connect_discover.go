@@ -13,9 +13,16 @@ func connectWaiting(creator string, members []music.User, main string) bool {
 	return main != "" && creator == main && len(members) == 1 && members[0].ID == main
 }
 
+func (a *app) connectPhoneRoom() bool {
+	if a.connect.hub {
+		return a.connect.snap.HubPhoneRoom
+	}
+	return a.connect.snap.RoomPresent
+}
+
 func (a *app) connectCanDiscover() bool {
 	r := &a.connect
-	return r.client != nil && r.name != "" && !r.restoring && !r.snap.RoomPresent &&
+	return r.client != nil && r.name != "" && !r.restoring && !a.connectPhoneRoom() &&
 		r.pending == "" && a.profile != nil && a.profile.ID == r.main &&
 		accountSource() == music.NetEase && !a.inTogether() && a.together.busy == "" && !a.quitting
 }
@@ -84,8 +91,11 @@ func (a *app) connectDiscovered(state music.RoomState, err error, automatic bool
 
 func (a *app) connectScheduleDiscovery() {
 	r := &a.connect
+	if r.hub {
+		return
+	}
 	if !a.settings.ConnectAuto || r.client == nil || r.name == "" || r.restoring ||
-		r.snap.RoomPresent || a.quitting || r.discoverTimer != nil {
+		a.connectPhoneRoom() || a.quitting || r.discoverTimer != nil {
 		return
 	}
 	gen := r.gen

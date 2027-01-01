@@ -16,6 +16,7 @@ if(active){
  command={song:"1",playing:true,progress:10000,type:"PLAY",user:"1",serverSeq:Date.now()-5000};
 }
 export async function account() {
+ if(host.secrets.get("cookies")==='{"MUSIC_U":"primary-fixture"}')return {id:"1",name:"Main"};
  return host.secrets.get("cookies")==='synthetic-session'?{id:"2",name:"Controller"}:null;
 }
 export async function signIn() {
@@ -27,7 +28,7 @@ export const cloudy = {together:{
  async status() {
   if(!active||existsSync(process.env.CLOUDY_TEST_ROOM_MISSING))return {status:"IDLE"};
   await fetch("https://music.163.com/eapi/listen/together/status/get");
-  return {status:"CONNECTED",room:{id:active,users:[{id:"1"},{id:"2"}]}};
+  return {status:"CONNECTED",room:{id:active,creator:"1",users:[{id:"1"},{id:"2"}]}};
  },
  async check() {return {joinable:true}},
  async accept({room}) {
@@ -165,6 +166,10 @@ test("the sidecar confirms playback, recovers the same room, and resets when joi
  assert.equal(transferred.playing,true);
  assert.ok(transferred.progress>=3500);
  assert.equal(observed.includes("CONFIRMED"),false);
+ // A delayed command from the other computer is rejected after observing
+ // the room, before it has the opportunity to report playback.
+ send({action:"seek",id:40,ms:100,expectedRoom:"first",expectedSeq:1});
+ assert.equal((await read("ACTION_ERROR")).id,40);
  const beforeQueue=observed.filter(event=>event==="NIM_EVENT").length;
  // An old build may already have uploaded the right list without adding
  // the controller's version. Repair it without issuing playback commands.

@@ -38,7 +38,7 @@ require (
 	github.com/ulikunitz/xz v0.5.15 // indirect
 	go.digitalxero.dev/rpm v0.3.4 // indirect
 	golang.org/x/crypto v0.57.0 // indirect
-	golang.org/x/net v0.59.0 // indirect
+	golang.org/x/net v0.59.0
 )
 
 replace github.com/egoist/mygo => github.com/nya-owo/mygo v0.7.5-0.20261231193125-5000b8353fc9

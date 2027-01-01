@@ -8,6 +8,7 @@ import { NeteaseRealtimeTransport } from "./nim-runtime/realtimeTransport.js";
 const dir=fileURLToPath(new URL(".",import.meta.url));
 let mainId="";
 const state=new Map(), secrets=new Map(), sensitive=new Set();
+let activeState=state, activeSecrets=secrets;
 const nativeFetch=globalThis.fetch;
 const allowed=new Set([
  "/eapi/login/qrcode/unikey","/eapi/login/qrcode/client/login","/api/nuser/account/get",
@@ -85,8 +86,8 @@ globalThis.fetch=async(url,options)=>{
  return response;
 };
 globalThis.host={
- storage:{get:key=>structuredClone(state.get(key)),set:(key,value)=>state.set(key,structuredClone(value)),remove:key=>state.delete(key)},
- secrets:{get:key=>secrets.get(key),set:(key,value)=>secrets.set(key,value),remove:key=>secrets.delete(key)},
+ storage:{get:key=>structuredClone(activeState.get(key)),set:(key,value)=>activeState.set(key,structuredClone(value)),remove:key=>activeState.delete(key)},
+ secrets:{get:key=>activeSecrets.get(key),set:(key,value)=>activeSecrets.set(key,value),remove:key=>activeSecrets.delete(key)},
  setting:()=>"",language:()=>"en",t:text=>text,
  crypto:{
   md5:text=>createHash("md5").update(text).digest("hex"),
@@ -101,6 +102,25 @@ globalThis.host={
 const source=readFileSync(join(dir,"index.js"),"utf8");
 const plugin=await import("data:text/javascript;base64,"+Buffer.from(source).toString("base64"));
 const together=plugin.cloudy.together;
+let primaryPlugin;
+// The independent hub obtains this cookie from the company computer's keyring.
+// Main-account API work shares the serialized command loop, but uses an
+// isolated plugin instance and never alters the small account's state.
+async function withPrimary(session,run){
+ if(typeof session!=="string"||!session)throw new Error("公司电脑的主账号尚未登录");
+ sensitive.add(session);
+ try{
+  for(const value of Object.values(JSON.parse(session)))if(typeof value==="string")sensitive.add(value);
+  if(!primaryPlugin){
+   const adapter=readFileSync(join(dir,"netease_native_fm.js"),"utf8");
+   primaryPlugin=await import("data:text/javascript;base64,"+Buffer.from(source+"\n"+adapter).toString("base64"));
+  }
+  activeState=new Map();activeSecrets=new Map([["cookies",session]]);
+  const account=await primaryPlugin.account();
+  if(String(account?.id)!==mainId)throw new Error("公司电脑的主账号已变化");
+  return await run(primaryPlugin);
+ }finally{activeState=state;activeSecrets=secrets}
+}
 async function getNimCredentials(){
  const cookies=JSON.parse(secrets.get("cookies")||"{}");
  for(const value of Object.values(cookies))if(typeof value==="string")sensitive.add(value);
@@ -323,12 +343,14 @@ async function replaceQueue(input,queue,repairVersion=false){
 }
 async function syncQueue(input){
  const queue=checkedQueue(input);
+ if(input.primarySession)await preparePrimaryFM(input);
  if(input.nativeFM){
   await awaitNativeFM(input.song);
   out("QUEUE_SYNCED",{id:input.id,applied:true});
   return;
  }
  await observe(false);
+ verifyExpected(input);
  if(!room||!command)throw new Error("暂未取得手机播放状态");
  // A radio refill supplies choices; it must not overwrite a song the
  // phone has just selected outside that list or send play/seek commands.
@@ -372,14 +394,32 @@ async function settleNativeFM(input,result){
  return result;
 }
 async function transfer(input){
+ if(input.primarySession)await preparePrimaryFM(input);
  if(input.nativeFM)await awaitNativeFM(input.song);
  else await observe(false);
+ if(!input.primarySession)verifyExpected(input);
  if(!room||!command)throw new Error("暂未取得手机播放状态");
  const queue=checkedQueue(input);
  if(!input.nativeFM)await replaceQueue(input,queue);
  let result=await alignTransferPlayback(input);
  if(input.nativeFM&&input.nativeInit)result=await settleNativeFM(input,result);
  out("TRANSFERRED",{id:input.id,...result});
+}
+function verifyExpected(input){
+ if(input.expectedRoom&&(room!==input.expectedRoom||!command||command.serverSeq!==input.expectedSeq))
+  throw new Error("其他设备已经改变播放状态，请重试");
+}
+async function preparePrimaryFM(input){
+ await observe(false);
+ verifyExpected(input);
+ const queue=checkedQueue(input), versions=latest?.list?.versions??[];
+ const own=Math.max(0,...versions.filter(v=>String(v.user)===mainId).map(v=>Number(v.version)||0));
+ const list={display:queue,random:queue,mode:"ORDER_LOOP",versions:[...versions.filter(v=>String(v.user)!==mainId),{user:mainId,version:own+1}]};
+ await withPrimary(input.primarySession,async p=>{
+  const status=await p.cloudy.together.status({});
+  if(status.room?.id!==room)throw new Error("主账号已不在当前房间");
+  await p.replaceNativeFMRoom({user:mainId,room,list});
+ });
 }
 async function joinInvitation(inv){
  if(!controller)throw new Error("请先绑定小号");
@@ -414,6 +454,17 @@ async function handle(input){
    break;
   }
   case "join-room":await joinInvitation({room:input.room,inviter:input.inviter});break;
+  case "hub-discover":{
+   if(!room){
+    const found=await withPrimary(input.primarySession,p=>p.cloudy.together.status({}));
+    const candidate=found.room;
+    if(candidate?.id&&String(candidate.creator)===mainId&&
+     (candidate.users?.length===1&&String(candidate.users[0].id)===mainId||
+      candidate.users?.length===2&&candidate.users.some(u=>String(u.id)===mainId)&&candidate.users.some(u=>String(u.id)===controller)))
+     await joinInvitation({room:candidate.id,inviter:mainId});
+   }
+   out("HUB_DISCOVERED",{id:input.id});break;
+  }
   case "connect":await connectNim();break;
   case "cancel-recovery":recoveringRoom=undefined;break;
   case "transfer":await transfer(input);break;
@@ -423,6 +474,7 @@ async function handle(input){
   case "play":
   case "pause":{
    await observe(false);
+   verifyExpected(input);
    if(!room||!command)throw new Error("暂未取得手机播放状态");
    if(input.song && input.song!==command.song)throw new Error("手机曲目已变化，请重试切换");
    const playing=input.action==="play";
@@ -431,12 +483,14 @@ async function handle(input){
   }
   case "seek":{
    await observe(false);
+   verifyExpected(input);
    if(!room||!command||!Number.isInteger(input.ms)||input.ms<0)throw new Error("无法调整手机播放进度");
    out("CONFIRMED",{id:input.id,...await sendReport({type:"PROGRESS",song:command.song,former:command.song,playing:command.playing,progress:input.ms})});
    break;
   }
   case "goto":{
    await observe(false);
+   verifyExpected(input);
    if(!room||!command)throw new Error("暂未取得手机播放状态");
    const target=input.song||latest?.list?.display?.find(id=>id!==command.song);
    if(!target||!latest?.list?.display?.includes(target))throw new Error("手机队列中没有这首歌");

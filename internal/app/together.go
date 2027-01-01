@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/nya-owo/cloudy/internal/connecthub"
 	"github.com/nya-owo/cloudy/internal/music"
 	"github.com/nya-owo/cloudy/internal/player"
 	"github.com/nya-owo/cloudy/internal/together"
@@ -135,6 +136,12 @@ func (a *app) togetherSignedIn(prof *music.Account) {
 		return
 	}
 	t.s = newTogetherSession(prof.ID)
+	if config, _ := connecthub.LocalConfig(); config != nil && accountSource() == music.NetEase {
+		// The hub owns this room. Do not restore an ordinary Together poller
+		// or a second local controller on either desktop.
+		a.connectStartWithSession(nil, true)
+		return
+	}
 	t.busy = "restore"
 	gen, s := t.gen, t.s
 	go func() {
@@ -274,7 +281,7 @@ func localKey(l together.Local) uint64 {
 // and copies its link to send. invite, if not "", is asked in at once.
 func (a *app) togetherCreate(tr *music.Track, invite string) {
 	t := &a.together
-	if a.connect.snap.RoomPresent || a.connect.pending == "join" {
+	if a.connect.hub || a.connect.snap.RoomPresent || a.connect.pending == "join" {
 		a.say("together", "请先结束跨设备连接")
 		return
 	}
@@ -434,7 +441,7 @@ func (a *app) togetherInvite(user string) {
 // togetherJoin comes into the room a shared link asks the listener to.
 func (a *app) togetherJoin(text string) {
 	t := &a.together
-	if a.connect.snap.RoomPresent || a.connect.pending == "join" {
+	if a.connect.hub || a.connect.snap.RoomPresent || a.connect.pending == "join" {
 		a.say("together", "请先结束跨设备连接")
 		return
 	}
