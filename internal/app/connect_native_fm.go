@@ -149,6 +149,13 @@ func (a *app) connectSendNativeFM(purpose string, v map[string]any) bool {
 			v["nativeFM"] = true
 			if purpose != "phone" {
 				v["progress"], v["playing"] = a.pl.Position().Milliseconds(), a.pl.Playing()
+				// Room initialization can prepend a fresh server-recommended
+				// batch after accepting the first local song. Keep the
+				// transfer pending until the controller has reconciled it.
+				if v["action"] == "transfer" {
+					v["nativeInit"] = true
+					v["observedAt"], v["duration"] = time.Now().UnixMilli(), a.pl.Duration().Milliseconds()
+				}
 			}
 			a.connectSendRaw(purpose, v)
 		})

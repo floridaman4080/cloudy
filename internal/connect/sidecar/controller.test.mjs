@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 
 const plugin = `
 import { existsSync } from "node:fs";
-let active=process.env.CLOUDY_TEST_EXISTING_ROOM, command, list={display:["1","2"],mode:"ORDER_LOOP",versions:[{user:"1",version:10}]}, delayedVersions;
+let active=process.env.CLOUDY_TEST_EXISTING_ROOM, command, list={display:["1","2"],mode:"ORDER_LOOP",versions:[{user:"1",version:10}]}, delayedVersions, initSkipped=false, phoneSkipped=false;
 if(active){
  globalThis.testRoom=active;
  command={song:"1",playing:true,progress:10000,type:"PLAY",user:"1",serverSeq:Date.now()-5000};
@@ -60,6 +60,26 @@ export const cloudy = {together:{
   globalThis.testEcho({senderId:"2",songId:report.song,commandType:report.type,
    progressMs:report.progress,playStatus:report.playing?"PLAY":"PAUSE",
    clientSeq:report.seq,serverSeq:command.serverSeq,receivedAtMs:Date.now()});
+  if(!initSkipped&&report.type==="PLAY"&&process.env.CLOUDY_TEST_NATIVE_INIT_SKIP&&
+    process.env.CLOUDY_TEST_NATIVE_FM&&existsSync(process.env.CLOUDY_TEST_NATIVE_FM)){
+   initSkipped=true;
+   // The room accepts the selected FM song, then its initialization
+   // prepends three recommendations and plays the new first track.
+   setTimeout(()=>{
+    list={...list,display:["7","8","9",...list.display]};
+    command={user:"2",type:"PLAY",song:"7",former:report.song,playing:true,progress:0,serverSeq:Date.now()};
+    globalThis.testEcho({senderId:"2",songId:"7",formerSongId:report.song,commandType:"PLAY",
+     progressMs:0,playStatus:"PLAY",serverSeq:command.serverSeq,receivedAtMs:Date.now()});
+   },750);
+  }
+  if(!phoneSkipped&&report.type==="PLAY"&&report.song==="3"&&initSkipped){
+   phoneSkipped=true;
+   setTimeout(()=>{
+    command={user:"1",type:"NEXT",song:"4",former:"3",playing:true,progress:0,serverSeq:Date.now()};
+    globalThis.testEcho({senderId:"1",songId:"4",formerSongId:"3",commandType:"NEXT",
+     progressMs:0,playStatus:"PLAY",serverSeq:command.serverSeq,receivedAtMs:Date.now()});
+   },650);
+  }
  },
  async end() {active=undefined},
 }};
@@ -108,7 +128,7 @@ test("the sidecar confirms playback, recovers the same room, and resets when joi
  ]);
  const missing=join(dir,"room-missing");
  const nativeFM=join(dir,"native-fm");
- const child=spawn(process.execPath,["--import",pathToFileURL(join(dir,"preload.mjs")).href,join(dir,"controller.mjs")],{stdio:["pipe","pipe","inherit"],env:{...process.env,CLOUDY_TEST_ROOM_MISSING:missing,CLOUDY_TEST_NATIVE_FM:nativeFM}});
+ const child=spawn(process.execPath,["--import",pathToFileURL(join(dir,"preload.mjs")).href,join(dir,"controller.mjs")],{stdio:["pipe","pipe","inherit"],env:{...process.env,CLOUDY_TEST_ROOM_MISSING:missing,CLOUDY_TEST_NATIVE_FM:nativeFM,CLOUDY_TEST_NATIVE_INIT_SKIP:"1"}});
  const closed=once(child,"close");
  t.after(async()=>{child.kill();await closed});
  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
@@ -175,12 +195,20 @@ test("the sidecar confirms playback, recovers the same room, and resets when joi
  // The main account has activated native FM. A playback transfer must
  // use the existing list even if Cloudy's older local list is shorter.
  await writeFile(nativeFM,"");
- send({action:"transfer",id:13,nativeFM:true,queue:["1","2"],random:[],mode:"ORDER_LOOP",song:"2",playing:true,progress:5000});
+ send({action:"transfer",id:13,nativeFM:true,nativeInit:true,queue:["1","2"],random:[],mode:"ORDER_LOOP",song:"2",playing:true,progress:5000});
  assert.equal((await read("TRANSFERRED")).song,"2");
  assert.equal(lastSnapshot.listMode,"FM");
  assert.equal(lastSnapshot.fmOwner,"phone-main");
  assert.equal(lastSnapshot.controllerVersion,3);
- assert.deepEqual(lastSnapshot.queue,["1","2","3","4","5","6"]);
+ assert.equal(lastSnapshot.command.song,"2");
+ assert.deepEqual(lastSnapshot.queue,["7","8","9","1","2","3","4","5","6"]);
+ // A real phone selection during initialization must still be honored.
+ send({action:"transfer",id:14,nativeFM:true,nativeInit:true,queue:["3","4"],random:[],mode:"ORDER_LOOP",song:"3",playing:true,progress:0});
+ assert.equal((await read("TRANSFERRED")).song,"3");
+ assert.equal(lastSnapshot.command.song,"4");
+ assert.equal(lastSnapshot.command.actor,"phone-main");
+ send({action:"transfer",id:15,nativeFM:true,queue:["1","2"],random:[],mode:"ORDER_LOOP",song:"2",playing:true,progress:0});
+ assert.equal((await read("TRANSFERRED")).song,"2");
  await unlink(nativeFM);
  await writeFile(missing,"");
  assert.equal((await read("ROOM_ENDED")).recovering,true);

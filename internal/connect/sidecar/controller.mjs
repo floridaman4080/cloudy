@@ -339,12 +339,7 @@ async function syncQueue(input){
  }
  out("QUEUE_SYNCED",{id:input.id,applied:queueMatches(input,queue)&&ownListVersion(latest?.list?.versions)>=version});
 }
-async function transfer(input){
- if(input.nativeFM)await awaitNativeFM(input.song);
- else await observe(false);
- if(!room||!command)throw new Error("暂未取得手机播放状态");
- const queue=checkedQueue(input);
- if(!input.nativeFM)await replaceQueue(input,queue);
+async function alignTransferPlayback(input){
  const sameSong=command.song===input.song, formerProgress=currentProgress();
  if(!sameSong)await sendReport({type:"GOTO",song:input.song,former:command.song,playing:input.playing,progress:0});
  const elapsed=input.playing&&Number.isFinite(input.observedAt)?Math.max(0,Date.now()-input.observedAt):0;
@@ -353,6 +348,37 @@ async function transfer(input){
  if(input.playing&&(progress>1000||(sameSong&&input.observedAt&&Math.abs(formerProgress-progress)>1000))){
   result=await sendReport({type:"PROGRESS",song:input.song,former:input.song,playing:true,progress});
  }
+ return result;
+}
+// Replacing a native FM list can trigger a second server-generated batch and
+// a controller playback command after the first PLAY has been accepted.
+// Finish the transfer only once the selected song survives initialization.
+async function settleNativeFM(input,result){
+ let until=Date.now()+3000, corrections=0;
+ while(Date.now()<until){
+  await new Promise(resolve=>setTimeout(resolve,350));
+  await observe(false);
+  if(!room||!command)throw new Error("手机私人漫游房间暂不可用");
+  if(command.serverSeq<result.serverSeq)continue;
+  if(actor(command.user)==="phone-main")return result;
+  if(command.song===input.song)continue;
+  if(nativeListMode!=="FM"||actor(nativeFMOwner)!=="phone-main"||
+     !latest?.list?.display?.includes(input.song)||corrections>=2)
+   throw new Error("私人漫游初始化后，所选歌曲暂无法同步");
+  corrections++;
+  result=await alignTransferPlayback(input);
+  until=Date.now()+3000;
+ }
+ return result;
+}
+async function transfer(input){
+ if(input.nativeFM)await awaitNativeFM(input.song);
+ else await observe(false);
+ if(!room||!command)throw new Error("暂未取得手机播放状态");
+ const queue=checkedQueue(input);
+ if(!input.nativeFM)await replaceQueue(input,queue);
+ let result=await alignTransferPlayback(input);
+ if(input.nativeFM&&input.nativeInit)result=await settleNativeFM(input,result);
  out("TRANSFERRED",{id:input.id,...result});
 }
 async function joinInvitation(inv){
