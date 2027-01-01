@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/nya-owo/cloudy/internal/music"
@@ -52,6 +53,35 @@ func TestTaskbarLyricsView(t *testing.T) {
 		if opened != i+1 {
 			t.Errorf("a right click on %s did not open the menu", on)
 		}
+	}
+}
+
+// They stay in the taskbar while nothing plays: with the song as it is paused,
+// with Cloudy's name as there is none, and their buttons do no harm.
+func TestTaskbarLyricsNothingPlays(t *testing.T) {
+	a := newTestApp()
+	a.settings = defaultSettings()
+	tt := ui.NewTester(a.tbView, tbMaxW, 48)
+	defer tt.Close()
+	tt.Advance(time.Second)
+	if name := mygo.App.Name(); !tt.HasText(name) {
+		t.Errorf("with no song it shows %q, want %q", tt.Texts(), name)
+	}
+	if err := tt.Hover("打开 Cloudy"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	for _, on := range []string{"上一首", "下一首"} {
+		if err := tt.Click(on); err != nil {
+			t.Error(err)
+		}
+	}
+	a.pl.Cue([]music.Track{fixtureTrack(7, music.Track{Name: "宝船", Duration: 200000})})
+	a.tb.live.changed()
+	a.redraw()
+	tt.Advance(time.Second)
+	if a.pl.Playing() || !tt.HasText("宝船") {
+		t.Errorf("paused it shows %q", tt.Texts())
 	}
 }
 
@@ -135,5 +165,48 @@ func TestTaskbarLyricsDrag(t *testing.T) {
 	tt.Release(move(at, 100))
 	if got := a.settings.TaskbarLyricsSpot; a.tb.drag.on || got != spot {
 		t.Errorf("their room gone while dragged: drag %v, spot from %+v to %+v", a.tb.drag.on, spot, got)
+	}
+}
+
+// The words take the color chosen at once, whatever the taskbar's theme is,
+// and go back to the taskbar's own (#872).
+func TestTaskbarLyricsInk(t *testing.T) {
+	a := newTestApp()
+	a.settings = defaultSettings()
+	a.pl.Cue([]music.Track{fixtureTrack(7, music.Track{Name: "宝船", Duration: 200000})})
+	tt := ui.NewTester(a.tbView, tbMaxW, 48)
+	defer tt.Close()
+	// light reports whether the song's name is drawn lighter than what is
+	// around it.
+	light := func() bool {
+		tt.Advance(time.Second)
+		tt.Frame()
+		at, ok := tt.Find("宝船")
+		if !ok {
+			t.Fatalf("no name in %q", tt.Texts())
+		}
+		img := tt.Image()
+		k := float32(img.Bounds().Dx()) / tbMaxW
+		lo, hi := 255, 0
+		for y := int(at.Y * k); y < int((at.Y+at.H)*k); y++ {
+			for x := int(at.X * k); x < int((at.X+at.W)*k); x++ {
+				v := int(img.RGBAAt(x, y).G)
+				lo, hi = min(lo, v), max(hi, v)
+			}
+		}
+		around := int(img.RGBAAt(int(at.X*k)-2, int(at.Y*k)).G)
+		return hi-around > around-lo
+	}
+	for _, dark := range []bool{true, false} {
+		a.thumbDark = dark
+		for _, c := range []struct {
+			ink  string
+			want bool
+		}{{"light", true}, {"dark", false}, {"", dark}, {"?", dark}} {
+			a.setTaskbarInk(c.ink)
+			if got := light(); got != c.want {
+				t.Errorf("a dark taskbar %v, ink %q: light words %v, want %v", dark, c.ink, got, c.want)
+			}
+		}
 	}
 }

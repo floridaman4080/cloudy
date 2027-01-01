@@ -63,7 +63,7 @@ func (a *app) notesBoxSized(version, notes string, ink paneInk, most, size float
 	if notes == "" {
 		return
 	}
-	ui.ScrollView().Style(s.MaxHeight(most), s.Padding(12, 16), s.Radius(14), s.Background(ink.hover), s.BorderWidth(0.5), s.BorderColor(ink.line)).Children(func() {
+	ui.ScrollView().Style(s.MaxHeight(most), s.Padding(12, 16), s.Radius(14), s.Background(ink.hover), s.BorderWidth(0.5), s.BorderColor(ink.line)).ScrollbarInsets(s.Pad(8, 0, 8, 0)).Children(func() {
 		notesText(notes, ink, size, ink.muted)
 	})
 }
@@ -138,6 +138,9 @@ func (a *app) updateBody(ink paneInk) {
 		}
 	case u.err != "":
 		title, sub = "没能检查更新", u.err
+		if u.installing {
+			title = "没能装好更新"
+		}
 		if u.byHand {
 			title = "回到稳定版要重新安装"
 		}

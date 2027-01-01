@@ -314,7 +314,8 @@ func (a *app) privateStickerTabs(ink paneInk) {
 		if p.tabsScroll == nil {
 			p.tabsScroll = ui.NewScrollState()
 		}
-		ui.ScrollView().TrackScroll(p.tabsScroll).Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX)).Key("sticker-groups").Style(s.Height(size), s.Shrink(0), s.Gap(gap), s.Justify(s.Start)).Children(tabs)
+		// Its bar runs in the panel's own margin, under the tabs.
+		ui.ScrollView().TrackScroll(p.tabsScroll).Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX)).Key("sticker-groups").Style(s.Height(size+barLane), s.MarginBottom(-barLane), s.Shrink(0), s.Gap(gap), s.Justify(s.Start)).Children(tabs)
 	}
 }
 
@@ -421,8 +422,10 @@ func (a *app) sendPrivateSticker(chat *privateChat, sticker music.Sticker, at ti
 		return
 	}
 	d.stickers.open, chat.sending = false, true
-	account, epoch, ctx, client := a.accountGen, d.epoch, d.ctx, d.client
+	account, epoch, client := a.accountGen, d.epoch, d.client
+	ctx, cancel := d.sendContext()
 	go func() {
+		defer cancel()
 		err := client.Send(ctx, id, music.Outgoing{Kind: "sticker", Sticker: &sticker})
 		a.post(func() { a.privateStickerAnswered(account, epoch, id, err) })
 	}()
@@ -430,6 +433,7 @@ func (a *app) sendPrivateSticker(chat *privateChat, sticker music.Sticker, at ti
 
 func (a *app) privateStickerAnswered(account, epoch int, id string, err error) {
 	if !a.privateRequestCurrent(account, epoch) {
+		a.privateSentClosed(account, id, err)
 		return
 	}
 	chat := a.dm.chats[id]

@@ -126,7 +126,6 @@ func TestListenPendingResolvesAndPersists(t *testing.T) {
 	old := listenDir
 	listenDir = func() (string, error) { return dir, nil }
 	t.Cleanup(func() { listenDir = old })
-	t.Cleanup(ledgerWrites.pending.Wait)
 	a := newTestApp()
 	a.profile = &music.Account{ID: "42"}
 	start := time.Date(2026, 12, 27, 10, 0, 0, 0, beijing)
@@ -153,7 +152,6 @@ func TestListenPendingResolvesAndPersists(t *testing.T) {
 	if r.count != 1 || r.phone != 1 || r.pending != 0 || r.secs != 180 {
 		t.Fatalf("resolved report %+v", r)
 	}
-	ledgerWrites.pending.Wait()
 	if got, _ := readLedger(42); len(got) != 1 || got[0].Platform != "iphone" || !got[0].isDetailed() {
 		t.Fatalf("saved ledger %+v", got)
 	}

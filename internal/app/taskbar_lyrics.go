@@ -31,10 +31,6 @@ type tbState struct {
 	// reach the part of the window that takes the mouse (tbReach).
 	shows, reach tbSpan
 	settle       *time.Timer // has reach shrink to shows once they are there
-	over         bool        // the pointer is over it
-	// pausedAt is when the song was paused: the lyrics leave the taskbar
-	// tbPauseHide later, as nothing is sung, unless the pointer is there.
-	pausedAt time.Time
 	// widthOf is the song and lyrics want was measured for.
 	widthOf tbWidthKey
 	live    *live
@@ -102,6 +98,14 @@ func (a *app) setTaskbarSide(side string) {
 	s.TaskbarLyricsSide = side
 	a.tb.live.changed()
 	a.placeTaskbarLyrics()
+	a.changed()
+}
+
+// setTaskbarInk has the lyrics in ink, "light", "dark" or, for "", the
+// taskbar's own.
+func (a *app) setTaskbarInk(ink string) {
+	a.settings.TaskbarLyricsInk = ink
+	a.tb.live.changed()
 	a.changed()
 }
 
@@ -180,8 +184,6 @@ type tbWidthKey struct {
 	lines int
 }
 
-const tbPauseHide = 10 * time.Second
-
 // tbSettle is when the lyrics are surely where they glide to (tbGlide), and
 // tbStickEase how they go the last bit to an end they stick to.
 const (
@@ -230,7 +232,8 @@ func (a *app) toggleTaskbarLyrics() {
 }
 
 // placeTaskbarLyrics puts the window in the taskbar's room, as wide as its
-// content, or hides it where there is no room or nothing plays.
+// content, or hides it where there is no room. Paused, or with no song, it
+// stays, as the owner wants it (2026-12-29).
 func (a *app) placeTaskbarLyrics() {
 	t := &a.tb
 	l := t.layout
@@ -238,16 +241,7 @@ func (a *app) placeTaskbarLyrics() {
 		return
 	}
 	room, _ := a.tbRoom()
-	idle := false
-	if a.pl.Playing() {
-		t.pausedAt = time.Time{}
-	} else if t.pausedAt.IsZero() {
-		t.pausedAt = time.Now()
-		time.AfterFunc(tbPauseHide+100*time.Millisecond, func() { a.post(a.placeTaskbarLyrics) })
-	} else {
-		idle = time.Since(t.pausedAt) >= tbPauseHide && !t.over && !t.drag.on
-	}
-	if !l.ok || a.pl.Current() == nil || idle || room.w() < tbPx(tbMinW, l.dpi) {
+	if !l.ok || room.w() < tbPx(tbMinW, l.dpi) {
 		a.tbLetGo() // gone from under the pointer: back where they were
 		if t.win != nil && t.win.IsVisible() {
 			t.win.Hide()
@@ -302,7 +296,6 @@ func (a *app) tbReach() {
 		}
 	}
 	set(reach)
-	tbSetOwn(tbRect{L: t.layout.bar.L + t.shows.L, T: t.layout.bar.T, R: t.layout.bar.L + t.shows.R, B: t.layout.bar.B})
 	if t.settle != nil {
 		t.settle.Stop()
 	}
@@ -420,10 +413,17 @@ func tbSung(sh tbShown, pos time.Duration) float32 {
 	return 0
 }
 
-// tbInk is the color of the taskbar lyrics' words: the taskbar's own, light
-// on a dark taskbar.
+// tbInk is the color of the taskbar lyrics' words and buttons: the one chosen,
+// or else the taskbar's own, light on a dark taskbar.
 func (a *app) tbInk() s.Color {
-	if a.thumbDark {
+	light := a.thumbDark
+	switch a.settings.TaskbarLyricsInk {
+	case "light":
+		light = true
+	case "dark":
+		light = false
+	}
+	if light {
 		return white
 	}
 	return s.RGB(0, 0, 0)
@@ -516,13 +516,7 @@ func (a *app) tbView() {
 			OnPointer(drag).
 			OnScroll(a.nScrollVolume).
 			ContextMenu(noMenu).OnMenuPress(func(ui.Point) { tbRightClick(a) }).
-			OnHover(func(in bool) {
-				over.Set(in)
-				t.over = in
-				if !in {
-					a.post(a.placeTaskbarLyrics) // paused long since: it goes now
-				}
-			}).
+			OnHover(func(in bool) { over.Set(in) }).
 			Children(func() {
 				ui.ButtonBase().Label("打开 Cloudy").OnPointer(drag).OnClick(func() {
 					if !t.drag.dropped() {

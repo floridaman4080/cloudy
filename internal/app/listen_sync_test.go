@@ -111,7 +111,6 @@ func TestListenFillsInFromPlayRecord(t *testing.T) {
 	old := listenDir
 	listenDir = func() (string, error) { return dir, nil }
 	t.Cleanup(func() { listenDir = old })
-	t.Cleanup(ledgerWrites.pending.Wait)
 	a := newTestApp()
 	a.profile = &music.Account{ID: "42"}
 	x := fixtureTrack(7, music.Track{Name: "Slow Motion", Duration: 205000})

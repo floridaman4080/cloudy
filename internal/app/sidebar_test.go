@@ -126,6 +126,39 @@ func TestSidebarPlaylistDragKeepsOrder(t *testing.T) {
 	}
 }
 
+// The account signed in to after the window was built can drag its playlists,
+// and those the closed list leaves out keep their order.
+func TestSidebarPlaylistDragAfterSignIn(t *testing.T) {
+	a := mineApp(t, 12)
+	a.motion = motionOff
+	a.settings.path = filepath.Join(t.TempDir(), "settings.json")
+	a.settings.SidebarPlaylistOrder = map[int64][]int64{1: {100, 111, 110, 109, 108, 107, 106, 105, 104, 103, 102, 101}}
+	tt := ui.NewTester(a.view, 1200, 1200)
+	tt.Frame()
+	lists := a.mine
+	a.signedIn(a.profile)
+	a.redraw()
+	tt.Frame()
+	a.mine = lists // as they come
+	a.redraw()
+	settle(tt)
+	from, found := tt.Find("拖动排序 歌单 10") // 109, the third of them
+	liked, pinned := tt.Find("我喜欢的音乐")
+	if !found || !pinned {
+		t.Fatalf("grip %v, liked songs %v", found, pinned)
+	}
+	x, startY, endY := from.X+from.W/2, from.Y+from.H/2, liked.Y+liked.H/2
+	tt.Press(ui.Point{X: x, Y: startY}, 0)
+	tt.MoveTo(ui.Point{X: x, Y: endY})
+	tt.Frame()
+	tt.Release(ui.Point{X: x, Y: endY})
+	tt.Frame()
+	want := []int64{100, 109, 111, 110, 108, 107, 106, 105, 104, 103, 102, 101}
+	if got := playlistIDs(a.orderedMine(a.mine)); !slices.Equal(got, want) {
+		t.Fatalf("drag left order %v, not %v", got, want)
+	}
+}
+
 // Holding a drag at the bottom edge scrolls far enough to reach playlists initially off screen.
 func TestSidebarPlaylistDragScrolls(t *testing.T) {
 	a := mineApp(t, 28)
@@ -243,7 +276,7 @@ func TestSidebarPlaylistCollapse(t *testing.T) {
 	}
 }
 
-// The plus still opens the naming dialog with both sections collapsed, without expanding either one.
+// The plus still asks for a name with both sections collapsed, without expanding either one.
 func TestNewPlaylistInCollapsedSidebar(t *testing.T) {
 	a := editTestApp()
 	tt := ui.NewTester(a.view, 1200, 800)
@@ -261,8 +294,8 @@ func TestNewPlaylistInCollapsedSidebar(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !a.naming.open {
-		t.Error("the plus did not open the naming dialog")
+	if _, ok := tt.Find("歌单名称"); !a.naming.inSide || !ok {
+		t.Error("the plus did not ask for a name in the sidebar")
 	}
 	if !a.mineCollapsed || !a.savedCollapsed {
 		t.Error("the plus also toggled a playlist section")
