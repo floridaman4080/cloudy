@@ -2,29 +2,40 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 )
 
-// The trial update series is independent of ordinary fork releases and
-// chooses the numerical version rather than release creation order.
-func TestLatestHubRelease(t *testing.T) {
-	var releases []hubRelease
-	if err := json.Unmarshal([]byte(`[
-	 {"tag_name":"trial/1.5.10-hub.99","draft":true,"prerelease":true,"assets":[{"name":"update-windows-amd64.json"}]},
-	 {"tag_name":"trial/1.5.10-hub.11","prerelease":true,"assets":[{"name":"Cloudy.zip"}]},
-	 {"tag_name":"v99.0.0","assets":[{"name":"update-windows-amd64.json"}]},
-	 {"tag_name":"trial/1.5.10-hub.9","prerelease":true,"assets":[{"name":"update-windows-amd64.json"}]},
-	 {"tag_name":"trial/1.5.10-hub.10","prerelease":true,"assets":[{"name":"update-windows-amd64.json"}]}
-	]`), &releases); err != nil {
-		t.Fatal(err)
-	}
-	tag, version := latestHubRelease(releases)
-	if tag != "trial/1.5.10-hub.10" || version != "1.5.10-hub.10" {
-		t.Fatalf("wrong hub release %s %s", tag, version)
+// Check the fixed update branch instead of the rate-limited releases API.
+func TestHubManifestUsesFixedFeed(t *testing.T) {
+	old := updateClient
+	defer func() { updateClient = old }()
+	for _, version := range []string{"1.5.10-hub.6", "1.5.10"} {
+		updateClient = &http.Client{Transport: hubManifestTransport(func(r *http.Request) (*http.Response, error) {
+			if !strings.HasPrefix(r.URL.String(), hubManifestURL+"?check=") {
+				t.Fatalf("wrong manifest endpoint %s", r.URL)
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"version":"` + version + `"}`))}, nil
+		})}
+		b, err := (hubUpdateFeed{}).Manifest(t.Context(), true)
+		if version == "1.5.10-hub.6" {
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Close()
+		} else if err == nil {
+			b.Close()
+			t.Fatal("ordinary release accepted")
+		}
 	}
 }
+
+type hubManifestTransport func(*http.Request) (*http.Response, error)
+
+func (f hubManifestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // The download leaves the company hub running. After its file arrives, the
 // hub is stopped before installation and restarted even if verification fails.
