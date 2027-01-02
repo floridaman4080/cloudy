@@ -2,10 +2,10 @@ param([string]$TailscaleIP, [int]$Port = 8765, [switch]$NoStartup)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 if (!(Test-Path -LiteralPath (Join-Path $root 'CloudyHub.exe'))) { throw 'CloudyHub.exe must be beside this script.' }
-$server = Join-Path $root 'hub-server.json'
-$local = Join-Path $root 'cloudy-hub.json'
-$home = Join-Path $root 'home-cloudy-hub.json'
-if ((Test-Path -LiteralPath $server) -or (Test-Path -LiteralPath $local) -or (Test-Path -LiteralPath $home)) {
+$hubServerConfigPath = Join-Path $root 'hub-server.json'
+$companyClientConfigPath = Join-Path $root 'cloudy-hub.json'
+$homeClientConfigPath = Join-Path $root 'home-cloudy-hub.json'
+if ((Test-Path -LiteralPath $hubServerConfigPath) -or (Test-Path -LiteralPath $companyClientConfigPath) -or (Test-Path -LiteralPath $homeClientConfigPath)) {
     throw 'Hub configuration already exists. Keep the paired files and use Start-Hub.cmd.'
 }
 if (!$TailscaleIP) {
@@ -33,12 +33,12 @@ $homeToken = New-PairToken
 # Use Unicode escapes so Windows PowerShell 5.1 can also read this script.
 $companyName = -join ([char[]]@(0x516c,0x53f8,0x7535,0x8111))
 $homeName = -join ([char[]]@(0x5bb6,0x91cc,0x7535,0x8111))
-Write-Config $server @{listen=@("127.0.0.1:$Port", "${TailscaleIP}:$Port"); devices=@(
+Write-Config $hubServerConfigPath @{listen=@("127.0.0.1:$Port", "${TailscaleIP}:$Port"); devices=@(
     @{id='company'; name=$companyName; token=$companyToken},
     @{id='home'; name=$homeName; token=$homeToken}
 )}
-Write-Config $local @{url="ws://127.0.0.1:$Port/connect"; device='company'; token=$companyToken}
-Write-Config $home @{url="ws://${TailscaleIP}:$Port/connect"; device='home'; token=$homeToken}
+Write-Config $companyClientConfigPath @{url="ws://127.0.0.1:$Port/connect"; device='company'; token=$companyToken}
+Write-Config $homeClientConfigPath @{url="ws://${TailscaleIP}:$Port/connect"; device='home'; token=$homeToken}
 
 & (Join-Path $root 'CloudyHub.exe') -check
 if ($LASTEXITCODE -ne 0) { throw 'Hub configuration/runtime check failed.' }
