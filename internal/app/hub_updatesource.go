@@ -16,7 +16,7 @@ import (
 )
 
 const hubReleasesURL = "https://github.com/floridaman4080/cloudy/releases/"
-const hubManifestURL = "https://raw.githubusercontent.com/floridaman4080/cloudy/refs/heads/hub-update-feed/update-windows-amd64.json"
+const hubManifestURL = "https://github.com/floridaman4080/cloudy/raw/refs/heads/hub-update-feed/update-windows-amd64.json"
 
 var hubVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+-hub\.\d+$`)
 
