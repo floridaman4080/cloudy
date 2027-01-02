@@ -46,7 +46,11 @@ try {
     foreach ($entry in @('cloudy-hub.json','home-cloudy-hub.json','hub-server.json')) {
         if (Test-Path -LiteralPath (Join-Path $stage $entry)) { throw 'A pairing file must not be packaged.' }
     }
-    Copy-Item -LiteralPath $stage -Destination $portable -Recurse
+    New-Item -ItemType Directory -Path $portable | Out-Null
+    foreach ($entry in $entries) {
+        Copy-Item -LiteralPath (Join-Path $stage $entry) -Destination $portable -Recurse
+    }
+    Copy-Item -LiteralPath (Join-Path $stage '.mygo-files') -Destination $portable
     $commit = & git rev-parse HEAD
     @('Source commit: ' + $commit, 'Windows x64 signed hub trial ' + $Version) | Set-Content -LiteralPath (Join-Path $portable 'BuildInfo.txt') -Encoding UTF8
     $sevenZip = Get-Command 7z.exe -ErrorAction SilentlyContinue
