@@ -60,6 +60,12 @@ func (a *app) connectDiscover(automatic bool) {
 
 func (a *app) connectDiscovered(state music.RoomState, err error, automatic bool) {
 	r := &a.connect
+	joined := false
+	defer func() {
+		if !joined {
+			r.hubStartFromCloudy = false
+		}
+	}()
 	r.pending = ""
 	if !a.connectCanDiscover() || (automatic && !a.settings.ConnectAuto) {
 		return
@@ -86,7 +92,7 @@ func (a *app) connectDiscovered(state music.RoomState, err error, automatic bool
 		return
 	}
 	r.status = "正在加入手机房间…"
-	a.connectSend("join", map[string]any{"action": "join-room", "room": room.ID, "inviter": r.main})
+	joined = a.connectSend("join", map[string]any{"action": "join-room", "room": room.ID, "inviter": r.main})
 }
 
 func (a *app) connectScheduleDiscovery() {

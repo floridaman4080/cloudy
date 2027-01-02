@@ -768,6 +768,67 @@ func TestConnectHubFollowsDesktop(t *testing.T) {
 	}
 }
 
+// An explicit desktop rejoin uploads that desktop's playlist and position;
+// an incoming phone snapshot while the upload is pending cannot replace it.
+func TestConnectHubManualJoinUsesLocalPlayback(t *testing.T) {
+	a := newTestApp()
+	a.pl.Cue([]music.Track{privateSong("10", "本机一"), privateSong("20", "本机二")})
+	a.pl.Hold(7 * time.Second)
+	c := connectTestRoom(a)
+	a.connect.hub, a.connect.hubOnline = true, true
+	a.connect.snap.RoomID = "room"
+	a.connect.mode = ""
+	a.connectHubSelect()
+	if len(c.calls) != 2 || c.calls[0]["action"] != "hub-select" || c.calls[1]["action"] != "transfer" || c.calls[1]["song"] != "10" || c.calls[1]["progress"] != int64(7000) {
+		t.Fatalf("manual join did not use local source: %v", c.calls)
+	}
+	connectTestEvent(t, a, "HTTP_OBSERVED", a.connect.snap)
+	if a.pl.Current().ID != "10" || a.connect.pending != "hub-join-cloudy" || len(c.calls) != 2 {
+		t.Fatal("phone snapshot replaced pending local choice")
+	}
+}
+
+// A phone-created room continues from its playback state without uploading a
+// desktop's stored session; choosing the phone explicitly is the same path.
+func TestConnectHubPhoneRoomUsesPhonePlayback(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		a := newTestApp()
+		a.pl.Share([]music.Track{privateSong("1", "一"), privateSong("2", "二"), privateSong("3", "三")}, nil, playerMode(music.RoomOrderLoop), 0, 0, false)
+		c := connectTestRoom(a)
+		a.connect.hub, a.connect.hubOnline, a.connect.hubSelected = true, true, !manual
+		a.connect.snap.RoomID = "room"
+		a.connect.snap.Command = &connect.Playback{Song: "1", Playing: false, Progress: 5000, Actor: "phone-main", ServerSeq: 2}
+		if manual {
+			a.connectHubJoin(false)
+		} else {
+			a.connect.mode = "sync"
+			connectTestEvent(t, a, "HTTP_OBSERVED", a.connect.snap)
+		}
+		if a.pl.Position() != 5*time.Second || a.pl.Playing() {
+			t.Fatal("phone's position was not adopted")
+		}
+		if len(c.calls) > 1 || len(c.calls) == 1 && c.calls[0]["action"] != "hub-select" {
+			t.Fatalf("phone source emitted a desktop transfer: %v", c.calls)
+		}
+	}
+}
+
+// A transfer acknowledgement arrives before the corresponding hub snapshot;
+// observing the previous queue at that instant must not echo a second seek.
+func TestConnectHubNativeAcknowledgementWaitsForSnapshot(t *testing.T) {
+	a := newTestApp()
+	a.pl.Cue([]music.Track{privateSong("10", "一"), privateSong("20", "二")})
+	a.pl.AttachRadio(fmRadio(music.FMExplore), func(func([]music.Track)) {})
+	a.pl.Hold(6 * time.Second)
+	c := connectTestRoom(a)
+	a.connect.hub, a.connect.mode, a.connect.pending, a.connect.request = true, "sync", "sync-transfer", 3
+	a.connect.snap.RoomID = "room"
+	connectTestEvent(t, a, "TRANSFERRED", map[string]any{"id": 3, "song": "10", "playing": true, "progress": 0, "actor": "controller", "serverSeq": 2})
+	if len(c.calls) != 0 || a.pl.Position() != 6*time.Second {
+		t.Fatalf("acknowledgement rewound or republished playback: %s, %v", a.pl.Position(), c.calls)
+	}
+}
+
 // Exiting the shared group only pauses this PC and informs the hub.
 func TestConnectHubDevicePanel(t *testing.T) {
 	a := newTestApp()
@@ -806,7 +867,7 @@ func TestConnectDevicePanelFrames(t *testing.T) {
 		dark, nowPlaying, room, disconnected bool
 		waiting                              bool
 		restoring, restoreFailed             bool
-		hub, hubOffline                      bool
+		hub, hubOffline, hubDetached         bool
 		width                                int
 	}{
 		{name: "light", room: true, width: 1280},
@@ -819,6 +880,8 @@ func TestConnectDevicePanelFrames(t *testing.T) {
 		{name: "hub-light", room: true, hub: true, width: 1100},
 		{name: "hub-dark-offline", room: true, hub: true, hubOffline: true, dark: true, width: 900},
 		{name: "hub-now-playing", room: true, hub: true, dark: true, nowPlaying: true, width: 1100},
+		{name: "hub-detached-light", room: true, hub: true, hubDetached: true, width: 1100},
+		{name: "hub-detached-dark", room: true, hub: true, hubDetached: true, dark: true, width: 900},
 	} {
 		t.Run(scene.name, func(t *testing.T) {
 			a := newTestApp()
@@ -857,6 +920,11 @@ func TestConnectDevicePanelFrames(t *testing.T) {
 				a.connect.hubDevices = []connecthub.DeviceStatus{{ID: "company", Name: "公司电脑", Online: true, Sync: true}, {ID: "home", Name: "家里电脑", Online: true, Sync: true}}
 				a.connect.snap.HubShared = true
 				a.connect.snap.HubPhoneConnected, a.connect.snap.HubPhoneRoom = !scene.hubOffline, !scene.hubOffline
+				if scene.hubDetached {
+					a.connect.hubSelected = false
+					a.connect.mode = ""
+					a.connect.hubDevices[1].Sync = false
+				}
 			}
 			a.connect.open = true
 			tt := ui.NewTester(a.view, float32(scene.width), 580)

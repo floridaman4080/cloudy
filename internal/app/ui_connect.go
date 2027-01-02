@@ -88,9 +88,14 @@ func (a *app) connectDialog() {
 						when(func() bool { return r.hub }, func() { a.connectHubPanel(ink) }, func() { a.connectModesPanel(ink) })
 					}, func() {
 						ui.Text("在手机主账号中发起一起听，Cloudy 即可查找房间。").Style(s.FontSize(12.5), s.TextColor(ink.muted), s.LineHeight(1.4))
-						primaryButton("一键连接手机", iconLink).Disabled(now(func() bool {
-							return !a.connectCanDiscover()
-						})).OnClick(func() { a.connectDiscover(false) })
+						when(func() bool { return r.hub }, func() {
+							primaryButton("从本机 Cloudy 同步", iconMonitor).Disabled(now(func() bool { return !a.connectCanDiscover() })).OnClick(func() { a.connectHubDiscover(true) })
+							softPill(iconPhone, "从手机继续同步", ink.text).Disabled(now(func() bool { return !a.connectCanDiscover() })).OnClick(func() { a.connectHubDiscover(false) })
+						}, func() {
+							primaryButton("一键连接手机", iconLink).Disabled(now(func() bool {
+								return !a.connectCanDiscover()
+							})).OnClick(func() { a.connectDiscover(false) })
+						})
 						ui.Text("也可以粘贴邀请链接连接").Style(s.FontSize(12.5), s.TextColor(ink.muted))
 						in := ui.TextInputBase(a.typed(func() *string { return &r.link })).Placeholder("粘贴一起听邀请链接")
 						in.OnSubmit(a.connectJoin)
@@ -136,7 +141,11 @@ func (a *app) connectHubPanel(ink paneInk) {
 		}
 		return "加入三端同步"
 	}), iconLink).
-		Disabled(now(func() bool { return !r.hubOnline || r.pending != "" })).OnClick(a.connectHubSelect)
+		Disabled(now(func() bool { return !r.hubOnline || r.pending != "" || !r.hubSelected && !r.snap.Connected() })).OnClick(a.connectHubSelect)
+	when(func() bool { return !r.hubSelected }, func() {
+		ui.Text("加入时以本机的队列和进度为准。").Style(s.FontSize(12.5), s.TextColor(ink.muted))
+		softPill(iconPhone, "从手机继续同步", ink.text).Disabled(now(func() bool { return !r.hubOnline || r.pending != "" || !r.snap.Connected() })).OnClick(func() { a.connectHubJoin(false) })
+	})
 	ui.Row().Style(s.Gap(8)).Children(func() {
 		disabled := now(func() bool { return !a.connectReady() || !r.hubSelected })
 		softPill(iconPlay, "同步播放", ink.text).Disabled(disabled).OnClick(func() { a.connectPhoneAction("play") })

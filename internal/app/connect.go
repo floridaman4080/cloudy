@@ -40,6 +40,7 @@ const connectEndGrace = 4 * time.Second
 
 type connectState struct {
 	hub, hubOnline, hubSelected, hubForce   bool
+	hubStartFromCloudy                      bool
 	hubDevices                              []connecthub.DeviceStatus
 	open                                    bool
 	client                                  connectClient
@@ -340,6 +341,7 @@ func (a *app) connectEvent(e connect.Event) {
 		r.hubOnline, r.pending, r.status = true, "login", "正在连接公司中枢…"
 	case "HUB_OFFLINE", "HUB_CONTROLLER_OFFLINE":
 		r.hubOnline = e.Kind != "HUB_OFFLINE"
+		r.hubStartFromCloudy = false
 		r.status = "中枢连接暂时中断，正在自动重连"
 		r.pending, r.name, r.code = "login", "", nil
 		r.snap, r.lastApplied = connect.Snapshot{}, 0
@@ -467,6 +469,13 @@ func (a *app) connectEvent(e connect.Event) {
 			r.pending = ""
 			r.status = "手机已连接"
 		}
+		if r.hub && r.hubStartFromCloudy && r.mode == "sync" && r.pending == "" && v.Command != nil {
+			r.hubStartFromCloudy = false
+			if a.pl.Current() != nil {
+				a.connectHubPublishLocal()
+				return
+			}
+		}
 		if r.mode == "sync" && r.syncLead {
 			if !wasConnected || !wasMainPresent {
 				r.syncDirty = true
@@ -566,10 +575,22 @@ func (a *app) connectEvent(e connect.Event) {
 			if v.Song != "" && (r.snap.Command == nil || v.ServerSeq >= r.snap.Command.ServerSeq) {
 				r.snap.Command = &v.Playback
 			}
+			if r.hub {
+				// The acknowledgement precedes the hub's authoritative queue
+				// snapshot. Do not publish or seek against the previous list.
+				a.connectRememberLocal()
+				return
+			}
 			a.connectNoteLocal()
 			if r.pending == "" && r.snap.NativeFM() && r.snap.Command != nil {
 				a.connectFollow(*r.snap.Command, true)
 			}
+		case "hub-join-cloudy":
+			r.pending, r.status = "", "本机播放已同步到三端"
+			if v.Song != "" && (r.snap.Command == nil || v.ServerSeq >= r.snap.Command.ServerSeq) {
+				r.snap.Command = &v.Playback
+			}
+			r.hubForce = true
 		case "sync-publish":
 			r.pending, r.status = "", "同步播放 · 本机主控"
 			if v.Song != "" && (r.snap.Command == nil || v.ServerSeq >= r.snap.Command.ServerSeq) {
@@ -604,6 +625,7 @@ func (a *app) connectEvent(e connect.Event) {
 		_ = json.Unmarshal(e.Data, &v)
 		if r.hub {
 			r.snap, r.lastApplied = connect.Snapshot{}, 0
+			r.hubStartFromCloudy = false
 			a.connectFail("手机房间暂不可用，中枢等待恢复")
 			a.connectResetLead()
 			a.connectScheduleDiscovery()
@@ -644,7 +666,15 @@ func (a *app) connectEvent(e connect.Event) {
 			}
 			publishing := r.pending == "sync-publish"
 			radioQueue := r.pending == "sync-radio-queue"
+			hubJoin := r.hub && r.pending == "hub-join-cloudy"
+			if r.hub && r.pending == "join" {
+				r.hubStartFromCloudy = false
+			}
 			a.connectFail(v.Message)
+			if hubJoin {
+				r.mode = ""
+				a.connectHubDetach()
+			}
 			if r.hub {
 				r.hubForce = true
 			}
@@ -710,7 +740,15 @@ func (a *app) connectJoin() {
 		return
 	}
 	r.status = "正在加入手机房间…"
-	a.connectSend("join", map[string]any{"action": "join", "link": link})
+	if r.hub {
+		if !a.connectHubEnable() {
+			return
+		}
+		r.hubStartFromCloudy = a.pl.Current() != nil
+	}
+	if !a.connectSend("join", map[string]any{"action": "join", "link": link}) {
+		r.hubStartFromCloudy = false
+	}
 }
 
 func (a *app) connectLeave() {
@@ -1222,6 +1260,9 @@ func connectLocalChanged(l together.Local, old togetherTold) bool {
 func (a *app) connectHoldAfterSong() bool {
 	r := &a.connect
 	if r.hub && r.mode == "sync" {
+		if !r.snap.RoomPresent {
+			return false
+		}
 		if cur := a.pl.Current(); r.client != nil && r.snap.Command != nil && cur != nil && cur.ID == r.snap.Command.Song {
 			_ = r.client.Send(map[string]any{"action": "ended", "hubRoom": r.snap.RoomID, "hubSong": cur.ID, "hubSeq": r.snap.Command.ServerSeq})
 		}

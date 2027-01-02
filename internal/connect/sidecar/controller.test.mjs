@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 
 const plugin = `
 import { existsSync } from "node:fs";
-let active=process.env.CLOUDY_TEST_EXISTING_ROOM, command, list={display:["1","2"],mode:"ORDER_LOOP",versions:[{user:"1",version:10}]}, delayedVersions, initSkipped=false, phoneSkipped=false;
+let active=process.env.CLOUDY_TEST_EXISTING_ROOM, command, list={display:["1","2"],mode:"ORDER_LOOP",versions:[{user:"1",version:10}]}, delayedVersions, initSkipped=false, phoneSkipped=false,sameSongReset=false;
 if(active){
  globalThis.testRoom=active;
  command={song:"1",playing:true,progress:10000,type:"PLAY",user:"1",serverSeq:Date.now()-5000};
@@ -62,6 +62,13 @@ export const cloudy = {together:{
   globalThis.testEcho({senderId:"2",songId:report.song,commandType:report.type,
    progressMs:report.progress,playStatus:report.playing?"PLAY":"PAUSE",
    clientSeq:report.seq,serverSeq:command.serverSeq,receivedAtMs:Date.now()});
+  if(!sameSongReset&&report.type==="PLAY"&&process.env.CLOUDY_TEST_NATIVE_SAME_RESET){
+   sameSongReset=true;
+   setTimeout(()=>{
+    command={user:"2",type:"PLAY",song:report.song,former:report.song,playing:true,progress:0,serverSeq:Date.now()};
+    globalThis.testEcho({senderId:"2",songId:report.song,formerSongId:report.song,commandType:"PLAY",progressMs:0,playStatus:"PLAY",serverSeq:command.serverSeq,receivedAtMs:Date.now()});
+   },2000);
+  }
   if(!initSkipped&&report.type==="PLAY"&&process.env.CLOUDY_TEST_NATIVE_INIT_SKIP&&
     process.env.CLOUDY_TEST_NATIVE_FM&&existsSync(process.env.CLOUDY_TEST_NATIVE_FM)){
    initSkipped=true;
@@ -302,7 +309,7 @@ test("hub native FM re-entry publishes on the main account and resumes controlle
   writeFile(join(dir,"preload.mjs"),preload),
   writeFile(join(nim,"realtimeTransport.js"),transport),
  ]);
- const child=spawn(process.execPath,["--import",pathToFileURL(join(dir,"preload.mjs")).href,join(dir,"controller.mjs")],{stdio:["pipe","pipe","inherit"],env:{...process.env,CLOUDY_TEST_EXISTING_ROOM:"persisted",CLOUDY_TEST_ROOM_MISSING:join(dir,"missing"),CLOUDY_TEST_NATIVE_FM:nativeFM}});
+ const child=spawn(process.execPath,["--import",pathToFileURL(join(dir,"preload.mjs")).href,join(dir,"controller.mjs")],{stdio:["pipe","pipe","inherit"],env:{...process.env,CLOUDY_TEST_EXISTING_ROOM:"persisted",CLOUDY_TEST_ROOM_MISSING:join(dir,"missing"),CLOUDY_TEST_NATIVE_FM:nativeFM,CLOUDY_TEST_NATIVE_SAME_RESET:"1"}});
  const closed=once(child,"close");
  t.after(async()=>{child.kill();await closed});
  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
@@ -327,6 +334,7 @@ test("hub native FM re-entry publishes on the main account and resumes controlle
  const result=await read("TRANSFERRED");
  assert.equal(result.song,"2");
  assert.equal(result.actor,"controller");
+ assert.ok(result.progress>=1400,"native initialization restarted the current song at zero");
  assert.equal(lastSnapshot.listMode,"FM");
  assert.equal(lastSnapshot.fmOwner,"phone-main");
  // A stale ordinary-list command cannot erase the native room mode.

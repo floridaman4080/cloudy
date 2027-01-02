@@ -389,17 +389,30 @@ async function settleNativeFM(input,result){
   if(!room||!command)throw new Error("手机私人漫游房间暂不可用");
   if(command.serverSeq<result.serverSeq)continue;
   if(actor(command.user)==="phone-main")return result;
-  if(command.song===input.song)continue;
+  // NetEase can initialize another recommendation batch with a new PLAY
+  // command for the very same song at zero. A newer controller event during
+  // this serialized initialization is not a user seek. Restore the running
+  // playback anchor just as we do if initialization jumps to another song.
+  const expectedProgress=result.progress+(result.playing?Math.max(0,Date.now()-result.observedAt):0);
+  const resetSameSong=command.song===input.song&&command.serverSeq>result.serverSeq&&
+   input.playing&&command.playing&&expectedProgress-currentProgress()>1400;
+  if(command.song===input.song&&!resetSameSong)continue;
   if(nativeListMode!=="FM"||actor(nativeFMOwner)!=="phone-main"||
      !latest?.list?.display?.includes(input.song)||corrections>=2)
    throw new Error("私人漫游初始化后，所选歌曲暂无法同步");
   corrections++;
-  result=await alignTransferPlayback(input);
+  // When it is already the selected playing song, only repair its position;
+  // sending another PLAY would itself risk restarting the decoder.
+  if(resetSameSong){
+   const progress=Math.round(Math.min(expectedProgress,input.duration>0?input.duration:Infinity));
+   result=await sendReport({type:"PROGRESS",song:input.song,former:input.song,playing:true,progress});
+  }else result=await alignTransferPlayback(input);
   until=Date.now()+3000;
  }
  return result;
 }
 async function transfer(input){
+ if(input.nativeFM&&input.nativeInit&&!Number.isFinite(input.observedAt))input.observedAt=Date.now();
  if(input.primarySession)await preparePrimaryFM(input);
  if(input.nativeFM)await awaitNativeFM(input.song);
  else await observe(false);
