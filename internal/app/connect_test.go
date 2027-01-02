@@ -107,6 +107,28 @@ func TestConnectNativeFMAdoptsRoomQueue(t *testing.T) {
 	}
 }
 
+// A hub desktop without a locally supported native FM adapter still asks the
+// company hub to publish FM, including when it starts again after an ordinary
+// playlist. The room must not silently become a small-account normal list.
+func TestConnectHubReentersNativeFMWithoutLocalAdapter(t *testing.T) {
+	a := newTestApp()
+	tracks := []music.Track{privateSong("1", "一"), privateSong("2", "二"), privateSong("3", "三")}
+	a.pl.Cue(tracks)
+	a.pl.AttachRadio(fmRadio(music.FMExplore), func(func([]music.Track)) {})
+	c := connectTestRoom(a)
+	a.connect.hub, a.connect.mode = true, "sync"
+	a.connect.snap.RoomID = "room"
+	if accountExtensions().NativeFMRoom != nil {
+		t.Fatal("test requires an unavailable desktop native FM adapter")
+	}
+	if !a.connectSend("sync-transfer", a.connectTransfer()) || len(c.calls) != 1 {
+		t.Fatalf("native FM transfer missing: %v", c.calls)
+	}
+	if c.calls[0]["hubNativeFM"] != true || c.calls[0]["nativeForceList"] != true || c.calls[0]["clearFM"] == true {
+		t.Fatalf("FM was sent as an ordinary playlist: %v", c.calls[0])
+	}
+}
+
 // The controller's progress acknowledgement after native FM initialization
 // must not seek the local decoder while it adopts the room's expanded list.
 func TestConnectNativeFMQueueAdoptionAvoidsUnnecessarySeek(t *testing.T) {

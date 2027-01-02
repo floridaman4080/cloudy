@@ -22,10 +22,10 @@ func supportsSongActions(source []byte) bool {
 }
 
 // The native-room adapter uses the same helper signatures in verified
-// NetEase releases 0.1.3 and 0.1.6, independently of the song adapter.
+// NetEase releases 0.1.3, 0.1.6 and 0.1.7, independently of the song adapter.
 func supportsNativeFM(source []byte) bool {
 	switch fmt.Sprintf("%x", sha256.Sum256(source)) {
-	case "8914bc43f6415ca6d845e69935044f0144a53a7e77878d2c58aceffbee2dd6b2", "7c850c44ccf786e5da2acab39bb85cd84b06fbae98aea336b0e003a7f668f17f":
+	case "8914bc43f6415ca6d845e69935044f0144a53a7e77878d2c58aceffbee2dd6b2", "7c850c44ccf786e5da2acab39bb85cd84b06fbae98aea336b0e003a7f668f17f", "f640a27aeb0a5e6dd354e65cea7166700fbc124eca5369ea98866a3edf203a73":
 		return true
 	}
 	return false

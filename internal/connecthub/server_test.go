@@ -195,6 +195,44 @@ func TestThreeDeviceHub(t *testing.T) {
 	})
 }
 
+// A home desktop starting FM again requests publication through the hub's
+// main account; it must not send a normal small-account queue replacement.
+func TestHubNativeFMReentryUsesCompanyCredential(t *testing.T) {
+	const primaryKey = "plugin:netease:fixture:cookies"
+	backend := &fakeController{commands: make(chan map[string]any, 8)}
+	identity := event("CONTROLLER_SIGNED_IN", map[string]string{"controller": "2"})
+	p := &peer{accepted: true, sync: true, out: make(chan wireEvent, 8), done: make(chan struct{})}
+	s := &Server{secrets: testSecrets{primaryKey: []byte("company-primary-fixture")}, primaryKey: primaryKey,
+		controller: backend, identity: &identity, snap: snapshotAt("10", 100), peers: map[string]*peer{"home": p}}
+	defer s.Close()
+	s.handle(p, map[string]any{"action": "transfer", "id": float64(9), "hubRoom": "room", "hubSong": "10", "hubSeq": float64(100),
+		"song": "20", "queue": []any{"20", "30"}, "hubNativeFM": true, "nativeForceList": true})
+	cmd := command(t, backend, "transfer")
+	if cmd["nativeFM"] != true || cmd["nativeInit"] != true || cmd["primarySession"] != "company-primary-fixture" {
+		t.Fatalf("native FM publication was not routed through the company session")
+	}
+	if s.pending == nil || s.pending.cmd["primarySession"] != nil {
+		t.Fatal("hub kept the primary credential in pending playback state")
+	}
+	snap := snapshotAt("20", 101)
+	snap.ListMode, snap.FMOwner = "FM", "phone-main"
+	data, _ := json.Marshal(snap)
+	s.onEvent(connect.Event{Kind: "HTTP_OBSERVED", Data: data})
+	ack, _ := json.Marshal(map[string]any{"id": cmd["id"], "song": "20", "serverSeq": 101, "playing": true})
+	s.onEvent(connect.Event{Kind: "TRANSFERRED", Data: ack})
+	if !s.sharedSnapshot().NativeFM() {
+		t.Fatal("confirmed native FM state was overwritten by the hub")
+	}
+	s.handle(p, map[string]any{"action": "transfer", "id": float64(10), "hubRoom": "room", "hubSong": "20", "hubSeq": float64(101),
+		"song": "20", "queue": []any{"10", "20", "30"}, "mode": "ORDER_LOOP"})
+	playbackOnly := command(t, backend, "transfer")
+	ack, _ = json.Marshal(map[string]any{"id": playbackOnly["id"], "song": "20", "serverSeq": 102, "playing": true})
+	s.onEvent(connect.Event{Kind: "TRANSFERRED", Data: ack})
+	if !s.sharedSnapshot().NativeFM() {
+		t.Fatal("playback-only transfer fabricated an ordinary room mode")
+	}
+}
+
 // A native FM room waits for the service's next recommendation instead of
 // wrapping the queue, while ordinary list and single loops remain defined.
 func TestNextSongModes(t *testing.T) {

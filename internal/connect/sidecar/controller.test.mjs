@@ -57,6 +57,7 @@ export const cloudy = {together:{
  },
  async heartbeat() {return {next:5000}},
  async send({report}) {
+  if(globalThis.testPrimaryDone&&host.secrets.get("cookies")!=='{"MUSIC_U":"synthetic"}')throw Error("controller account was replaced by the main account");
   command={...report,user:"2",clientSeq:report.seq,serverSeq:Date.now()};
   globalThis.testEcho({senderId:"2",songId:report.song,commandType:report.type,
    progressMs:report.progress,playStatus:report.playing?"PLAY":"PAUSE",
@@ -277,4 +278,64 @@ test("saved login discovers an existing room and rejects a different room withou
   child.stdin.end(JSON.stringify({action:"stop"})+"\n");
   assert.equal((await closed)[0],0);
  }
+});
+
+test("hub native FM re-entry publishes on the main account and resumes controller playback", {timeout: 12000}, async t=>{
+ const dir=await mkdtemp(join(tmpdir(),"cloudy-hub-native-fm-"));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const nim=join(dir,"nim-runtime"), nativeFM=join(dir,"native-fm");
+ await mkdir(nim);
+ const adapter=`
+ import { writeFileSync } from "node:fs";
+ export async function replaceNativeFMRoom({user,room,list}){
+  if(host.secrets.get("cookies")!=='{\"MUSIC_U\":\"primary-fixture\"}'||user!=="1"||room!=="persisted"||list.versions.find(v=>v.user==="1")?.version!==11)
+   throw Error("native FM publication did not use the main session and next main list version");
+  writeFileSync(process.env.CLOUDY_TEST_NATIVE_FM,"");
+  globalThis.testPrimaryDone=true;
+ }
+ `;
+ await Promise.all([
+  copyFile(new URL("./controller.mjs",import.meta.url),join(dir,"controller.mjs")),
+  writeFile(join(dir,"package.json"),'{"type":"module"}'),
+  writeFile(join(dir,"index.js"),plugin),
+  writeFile(join(dir,"netease_native_fm.js"),adapter),
+  writeFile(join(dir,"preload.mjs"),preload),
+  writeFile(join(nim,"realtimeTransport.js"),transport),
+ ]);
+ const child=spawn(process.execPath,["--import",pathToFileURL(join(dir,"preload.mjs")).href,join(dir,"controller.mjs")],{stdio:["pipe","pipe","inherit"],env:{...process.env,CLOUDY_TEST_EXISTING_ROOM:"persisted",CLOUDY_TEST_ROOM_MISSING:join(dir,"missing"),CLOUDY_TEST_NATIVE_FM:nativeFM}});
+ const closed=once(child,"close");
+ t.after(async()=>{child.kill();await closed});
+ const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
+ const send=input=>child.stdin.write(JSON.stringify(input)+"\n");
+ let lastSnapshot;
+ const read=async kind=>{
+  for(;;){
+   const {value,done}=await lines.next();assert.equal(done,false);
+   const match=/^PROBE (\S+) (.+)$/.exec(value);if(!match)continue;
+   const [,name,data]=match,payload=JSON.parse(data);
+   if(name==="HTTP_OBSERVED")lastSnapshot=payload;
+   if(name===kind)return payload;
+   assert.notEqual(name,"ACTION_ERROR",payload.message);
+  }
+ };
+ send({action:"login",mainId:"1",id:1});
+ await read("CONTROLLER_SIGNED_IN");
+ const joined=await read("JOIN_RESULT");
+ await read("NIM_STATUS");
+ assert.equal(joined.listMode,"");
+ send({action:"transfer",id:2,expectedRoom:"persisted",expectedSeq:joined.command.serverSeq,primarySession:'{"MUSIC_U":"primary-fixture"}',nativeFM:true,nativeInit:true,queue:["1","2"],random:[],mode:"ORDER_LOOP",song:"2",playing:true,progress:0});
+ const result=await read("TRANSFERRED");
+ assert.equal(result.song,"2");
+ assert.equal(result.actor,"controller");
+ assert.equal(lastSnapshot.listMode,"FM");
+ assert.equal(lastSnapshot.fmOwner,"phone-main");
+ // A stale ordinary-list command cannot erase the native room mode.
+ send({action:"queue",id:3,expectedRoom:"persisted",expectedSeq:result.serverSeq,queue:["2","3"],random:[],mode:"ORDER_LOOP",song:"2"});
+ assert.equal((await read("ACTION_ERROR")).id,3);
+ send({action:"queue",id:4,expectedRoom:"persisted",expectedSeq:result.serverSeq,queue:["1","2"],random:[],mode:"ORDER_LOOP",song:"2",repairVersion:true});
+ assert.deepEqual(await read("QUEUE_SYNCED"),{id:4,applied:true});
+ assert.equal(lastSnapshot.listMode,"FM");
+ send({action:"stop"});
+ await read("STOPPED");
+ assert.equal((await closed)[0],0);
 });

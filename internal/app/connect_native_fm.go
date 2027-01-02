@@ -57,7 +57,16 @@ func publishNativeFM(ctx context.Context, api music.Together, native music.Nativ
 }
 
 func (a *app) connectWantsNativeFM() bool {
-	return isPersonalFM(a.pl.Radio()) && a.connect.snap.RoomID != "" && accountExtensions().NativeFMRoom != nil && accountExtensions().Together != nil
+	if !isPersonalFM(a.pl.Radio()) || a.connect.snap.RoomID == "" {
+		return false
+	}
+	// The hub publishes FM through its own bundled, verified NetEase adapter.
+	// A desktop plugin update must not silently turn this into an ordinary list.
+	if a.connect.hub {
+		return true
+	}
+	extensions := accountExtensions()
+	return extensions.NativeFMRoom != nil && extensions.Together != nil
 }
 
 func (a *app) connectUseRoomFM() {

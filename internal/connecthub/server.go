@@ -584,11 +584,16 @@ func (s *Server) onEvent(e connect.Event) {
 				s.snap.Command = &p
 			}
 			if e.Kind == "TRANSFERRED" && !boolValue(op.cmd, "nativeFM") {
+				// The controller skips identical list writes in an active native
+				// room. Such a playback transfer does not clear the FM mode.
+				keepFM := s.snap.ListMode == "FM" && !boolValue(op.cmd, "clearFM") && slices.Equal(s.snap.Queue, stringList(op.cmd["queue"]))
 				s.snap.Queue = stringList(op.cmd["queue"])
 				s.snap.Random = stringList(op.cmd["random"])
 				s.snap.Mode = str(op.cmd, "mode")
-				s.snap.ListMode = ""
-				s.snap.FMOwner = ""
+				if !keepFM {
+					s.snap.ListMode = ""
+					s.snap.FMOwner = ""
+				}
 			}
 		}
 		if boolValue(op.cmd, "hubRecover") && e.Kind == "TRANSFERRED" {

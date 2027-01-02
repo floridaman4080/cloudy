@@ -327,6 +327,12 @@ async function replaceQueue(input,queue,repairVersion=false){
  const mode=["ORDER_LOOP","SINGLE_LOOP","RANDOM"].includes(input.mode)?input.mode:"ORDER_LOOP";
  const versions=latest?.list?.versions??[];
  const ownVersion=ownListVersion(versions);
+ // A hub request based on an old ordinary-list snapshot must not replace a
+ // newly activated native room. Identical queues need no controller repair.
+ if(input.expectedRoom&&nativeListMode==="FM"&&!input.clearFM){
+  if(!queueMatches(input,queue))throw new Error("手机已进入私人漫游，请同步后重试选歌");
+  return ownVersion;
+ }
  const versionCurrent=ownVersion>0&&(listVersionRoom!==room||ownVersion>=listVersion);
  if(queueMatches(input,queue)&&(!repairVersion||versionCurrent))return ownVersion;
  // As in ordinary Together, every replacement advances the sender's
