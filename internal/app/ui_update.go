@@ -133,6 +133,9 @@ func (a *app) updateBody(ink paneInk) {
 		title, sub = "正在检查更新", current
 	case u.ready:
 		title, sub = "新版本已经装好", "重启后生效"
+		if u.err != "" {
+			sub = u.err
+		}
 		if u.up != nil && u.up.Older {
 			title = "稳定版已经装好"
 		}
@@ -170,6 +173,9 @@ func (a *app) updateBody(ink paneInk) {
 		if u.downloading {
 			ui.Text(now(func() string {
 				if u.total > 0 {
+					if u.got >= u.total {
+						return "正在安装更新…"
+					}
 					return fmt.Sprintf("正在下载 %d%%", int(float64(u.got)*100/float64(u.total)))
 				}
 				return "正在下载…"
@@ -187,7 +193,9 @@ func (a *app) updateBody(ink paneInk) {
 		case u.err != "":
 			// Neither GitHub nor its mirrors: the installers wait on a
 			// cloud drive reachable from anywhere.
-			if manualDownloadURL != "" {
+			if hubTrialBuild() {
+				settingButton(ink, "试用版下载页", iconDownload, false, false).OnClick(func() { mygo.Shell.OpenExternal(hubReleasesURL) })
+			} else if manualDownloadURL != "" {
 				settingButton(ink, "从夸克网盘下载", iconDownload, false, false).OnClick(func() {
 					mygo.Shell.OpenExternal(manualDownloadURL)
 				})

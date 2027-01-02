@@ -230,6 +230,12 @@ func (a *app) connectRestoreFailed(message string) {
 }
 
 func (a *app) connectStop() {
+	if c := a.connectDetachClient(); c != nil {
+		go c.Close()
+	}
+}
+
+func (a *app) connectDetachClient() connectClient {
 	r := &a.connect
 	c := r.client
 	a.connectStopDiscovery()
@@ -238,9 +244,7 @@ func (a *app) connectStop() {
 	if a.pl.Playing() {
 		a.pl.ResumeRadioFeed()
 	}
-	if c != nil {
-		go c.Close()
-	}
+	return c
 }
 
 func (a *app) connectForget() {

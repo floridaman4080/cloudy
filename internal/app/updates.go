@@ -9,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"github.com/nya-owo/cloudy/internal/connecthub"
 	"github.com/nya-owo/cloudy/internal/plugin"
 )
 
@@ -70,6 +71,10 @@ func updateSources() []struct{ source, label string } {
 func (a *app) applyUpdateSource() {
 	f := feedOf(a.settings.UpdateSource)
 	plugin.SetMirrors(f.mirrors...)
+	if hubTrialBuild() {
+		mygo.Updater.SetSource(hubUpdateFeed{f})
+		return
+	}
 	mygo.Updater.SetSource(f)
 }
 
@@ -143,7 +148,7 @@ func (a *app) checkedUpdates(up *mygo.Update, err error) {
 	}
 	switch {
 	case err != nil:
-		u.up, u.err, u.byHand = nil, updateError(err), oldRelease(err)
+		u.up, u.err, u.byHand = nil, updateError(err), oldRelease(err) && !hubTrialBuild()
 	case up == nil:
 		u.up, u.err = nil, ""
 	default:
@@ -189,19 +194,30 @@ func (a *app) installUpdate() {
 	}
 	a.redraw()
 	go func() {
-		err := installUpdate(up, func(got, total int64) {
+		progress := func(got, total int64) {
 			a.post(func() {
 				a.update.got, a.update.total = got, total
 				a.redraw()
 			})
-		})
+		}
+		var installed bool
+		var err error
+		if hubTrialBuild() {
+			installed, err = installTrialWithHub(up.Install, a.pauseTrialControllers, progress)
+		} else {
+			err = installUpdate(up, progress)
+			installed = err == nil
+		}
 		a.post(func() {
 			u := &a.update
 			u.downloading = false
-			if err != nil {
+			if !installed {
 				u.err = "安装失败：" + err.Error()
 			} else {
 				u.ready = true
+				if err != nil {
+					u.err = "更新已安装；" + err.Error()
+				}
 				// Said at the first launch of it.
 				a.settings.UpdateNotes = &updateNotes{Version: up.Version, Notes: up.Notes, Back: up.Older}
 				a.settings.save()
@@ -212,6 +228,77 @@ func (a *app) installUpdate() {
 			a.redraw()
 		})
 	}()
+}
+
+// MyGo downloads and verifies its signed update before replacing files. Once
+// the download reaches its exact size, pause the local company hub so its
+// Node/NIM files can be swapped. Resume it on both success and failure.
+// A home installation's pause function has no remote side effects.
+func installTrialWithHub(install func(context.Context, func(int64, int64)) error, pause func() (func() error, error), progress func(int64, int64)) (bool, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var ready bool
+	var stopErr error
+	var resume func() error
+	installErr := install(ctx, func(got, total int64) {
+		if progress != nil {
+			progress(got, total)
+		}
+		if !ready && total > 0 && got >= total {
+			ready = true
+			resume, stopErr = pause()
+			if stopErr != nil {
+				cancel()
+			}
+		}
+	})
+	if stopErr != nil {
+		installErr = stopErr
+	}
+	var restartErr error
+	if resume != nil {
+		restartErr = resume()
+	}
+	return installErr == nil, errors.Join(installErr, restartErr)
+}
+
+func (a *app) pauseTrialControllers() (func() error, error) {
+	// A portable copy used in the original two-device mode can also have a
+	// local NIM sidecar holding connect-runtime files. Close only that
+	// transport and keep the user's room intact, just like an ordinary quit.
+	var local connectClient
+	var mode string
+	var bound bool
+	mygo.RunOnMain(func() {
+		r := &a.connect
+		if !r.hub && r.client != nil {
+			mode, bound = r.mode, r.name != ""
+			local = a.connectDetachClient()
+		}
+	})
+	if local != nil {
+		local.Close()
+	}
+	resumeHub, err := connecthub.PauseLocalHubForUpdate()
+	if local == nil {
+		return resumeHub, err
+	}
+	resume := func() error {
+		var restoreErr error
+		if resumeHub != nil {
+			restoreErr = resumeHub()
+		}
+		if bound {
+			mygo.RunOnMain(func() {
+				if !a.quitting && a.connect.client == nil {
+					a.connect.mode = mode
+					a.connectStartWithSession(nil, true)
+				}
+			})
+		}
+		return restoreErr
+	}
+	return resume, err
 }
 
 // updateError says why a check failed, in the listener's words.

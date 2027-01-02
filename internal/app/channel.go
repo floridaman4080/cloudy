@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 
 	"github.com/nya-owo/cloudy/internal/store"
 )
@@ -78,7 +80,7 @@ func (s *settings) takesPreviews() bool { return previewsHere && s.UpdateChannel
 
 // applyUpdateChannel has the updater look on the channel chosen.
 func (a *app) applyUpdateChannel() {
-	mygo.Updater.SetPrereleases(a.settings.takesPreviews())
+	mygo.Updater.SetPrereleases(hubTrialBuild() || a.settings.takesPreviews())
 }
 
 // setUpdateChannel chooses a channel. What a check found on the other one
@@ -134,6 +136,12 @@ func (a *app) settleChannel(version string) {
 // channelRow is the settings' choice of a channel, each said as the pointer
 // rests on it. It takes effect at the next check.
 func (a *app) channelRow(k *settingsKit) {
+	if hubTrialBuild() {
+		k.row("发布渠道", "从你的 GitHub fork 检查已签名的三端试用版", func() {
+			ui.Text("三端试用版").Style(style.FontSize(13), style.TextColor(k.ink.muted))
+		})
+		return
+	}
 	if !previewsHere {
 		return
 	}

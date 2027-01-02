@@ -89,6 +89,8 @@ func main() {
 			server.Tick()
 		case <-stop:
 			return
+		case <-server.ShutdownRequested():
+			return
 		case err := <-failed:
 			log.Print("中枢服务停止：", err)
 			return

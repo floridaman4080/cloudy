@@ -3,6 +3,7 @@ package connecthub
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -264,5 +265,48 @@ func TestRebasePlaybackClock(t *testing.T) {
 	var got connect.Snapshot
 	if json.Unmarshal(rebase(e, 10000).Data, &got) != nil || got.Command.ObservedAt != 9500 {
 		t.Fatalf("rebased snapshot: %+v", got.Command)
+	}
+}
+
+// The updater may close only its own locally authenticated company hub, not
+// remotely interrupt another device's playback.
+func TestShutdownOnlyLocalCompany(t *testing.T) {
+	company := Device{ID: "company", Name: "公司", Token: strings.Repeat("a", 48)}
+	home := Device{ID: "home", Name: "家里", Token: strings.Repeat("b", 48)}
+	s, err := NewServer(ServerConfig{Listen: []string{"127.0.0.1:8765"}, Devices: []Device{company, home}}, testSecrets{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, tc := range []struct {
+		method, addr string
+		device       Device
+		code         int
+	}{
+		{http.MethodGet, "127.0.0.1:1234", company, http.StatusMethodNotAllowed},
+		{http.MethodPost, "100.100.100.100:1234", company, http.StatusUnauthorized},
+		{http.MethodPost, "127.0.0.1:1234", home, http.StatusUnauthorized},
+		{http.MethodPost, "127.0.0.1:1234", Device{ID: "company", Token: "invalid"}, http.StatusUnauthorized},
+		{http.MethodPost, "127.0.0.1:1234", company, http.StatusAccepted},
+	} {
+		req := httptest.NewRequest(tc.method, "http://127.0.0.1:8765/shutdown", nil)
+		req.RemoteAddr = tc.addr
+		req.Header.Set("Authorization", "Bearer "+tc.device.Token)
+		req.Header.Set("X-Cloudy-Device", tc.device.ID)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != tc.code {
+			t.Fatalf("shutdown status %d, want %d", w.Code, tc.code)
+		}
+		select {
+		case <-s.ShutdownRequested():
+			if tc.code != http.StatusAccepted {
+				t.Fatal("unauthorized shutdown")
+			}
+		default:
+			if tc.code == http.StatusAccepted {
+				t.Fatal("authorized shutdown not delivered")
+			}
+		}
 	}
 }

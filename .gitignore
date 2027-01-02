@@ -7,4 +7,11 @@ mygo_windows_*.syso
 /internal/connect/sidecar/node_modules/
 /resources/windows-amd64/connect-runtime/
 /resources/windows-amd64/.connect-runtime.*/
+/resources/windows-amd64/CloudyHub.exe
+/resources/windows-amd64/Setup-Hub.cmd
+/resources/windows-amd64/Setup-Hub.ps1
+/resources/windows-amd64/Start-Hub.cmd
+/resources/windows-amd64/Start-Hub.ps1
+/resources/windows-amd64/README.zh-CN.md
+/resources/windows-amd64/LICENSE
 .DS_Store

@@ -76,6 +76,8 @@ type Server struct {
 	end              *ending
 	peers            map[string]*peer
 	closed           bool
+	shutdown         chan struct{}
+	shutdownOnce     sync.Once
 	lastDiscovery    time.Time
 	lastRecovery     time.Time
 	restartAfter     time.Time
@@ -85,7 +87,7 @@ func NewServer(config ServerConfig, secrets Secrets, start StartController) (*Se
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	s := &Server{config: config, secrets: secrets, start: start, peers: make(map[string]*peer)}
+	s := &Server{config: config, secrets: secrets, start: start, peers: make(map[string]*peer), shutdown: make(chan struct{})}
 	if b, err := secrets.Get(mainSecretKey); err == nil && numeric.Match(b) {
 		s.main = string(b)
 	}
@@ -120,14 +122,25 @@ func (s *Server) Close() {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/connect", func(w http.ResponseWriter, r *http.Request) {
-		var device Device
-		for _, d := range s.config.Devices {
-			if d.ID == r.Header.Get("X-Cloudy-Device") && subtle.ConstantTimeCompare([]byte("Bearer "+d.Token), []byte(r.Header.Get("Authorization"))) == 1 {
-				device = d
-				break
-			}
+	mux.HandleFunc("/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
 		}
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() || s.authenticatedDevice(r).ID != "company" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		if flush, ok := w.(http.Flusher); ok {
+			flush.Flush()
+		}
+		s.shutdownOnce.Do(func() { close(s.shutdown) })
+	})
+	mux.HandleFunc("/connect", func(w http.ResponseWriter, r *http.Request) {
+		device := s.authenticatedDevice(r)
 		if device.ID == "" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -144,6 +157,19 @@ func (s *Server) Handler() http.Handler {
 	})
 	return mux
 }
+
+func (s *Server) authenticatedDevice(r *http.Request) Device {
+	for _, d := range s.config.Devices {
+		if d.ID == r.Header.Get("X-Cloudy-Device") && subtle.ConstantTimeCompare([]byte("Bearer "+d.Token), []byte(r.Header.Get("Authorization"))) == 1 {
+			return d
+		}
+	}
+	return Device{}
+}
+
+// ShutdownRequested is closed only by the authenticated local company client.
+// It stops the process without ending the NetEase room.
+func (s *Server) ShutdownRequested() <-chan struct{} { return s.shutdown }
 
 func (s *Server) serve(ws *websocket.Conn, device Device, local bool) {
 	ws.MaxPayloadBytes = frameLimit
